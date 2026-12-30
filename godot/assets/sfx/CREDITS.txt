@@ -1,4 +1,7 @@
-IronMetal sound effects. Recordings from freesound.org; CC0 needs no credit, CC BY is credited in the game.
+IronMetal sound effects. For recordings from freesound.org, CC0 needs no credit, CC BY is credited in the game.
+
+motor_*    Engine, exhaust and tyre effects generated with Sound for IronMetal.
+           Edited, equalized and level-matched for dynamic playback. The shift is a one-shot.
 
 launch / launch_heavy   100772  "Huge rocket launcher"                         CGEffex        CC BY 4.0
 incoming_hit            530886  "Incoming Artillery Strike Cinematic Explosion" EvanBoyerman  CC BY 3.0

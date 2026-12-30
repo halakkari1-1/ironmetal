@@ -13,7 +13,7 @@ signal session_over(reason: String)    # the room closed under us (host left, ki
 
 const PORT := 24680
 const DISCO_PORT := 24681
-const PROTO := 2                       # bump whenever the messages change: older builds are refused politely
+const PROTO := 3                       # older builds generate different obstacle positions and barrel indices
 const MAX_PLAYERS := 9
 const SNAP_HZ := 20.0
 const INPUT_HZ := 30.0

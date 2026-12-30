@@ -1,6 +1,6 @@
 extends Node
-## Sound: recorded effects (CC0 / CC BY, see assets/sfx/CREDITS.txt), the engine loop, and music.
-## Every stream is loaded once at start-up, so nothing ever decodes or stalls in the middle of a fight.
+## Effects and vehicle audio (sources in assets/sfx/CREDITS.txt).
+## Load the small sound bank once, before a match.
 ## World sounds play on a fixed pool of 3D voices placed where the sound happens: Godot pans and fades them
 ## against the camera. When the pool is busy the quietest, oldest voice is reused instead of piling up more.
 
@@ -15,12 +15,20 @@ const BANKS := {
 const ONESHOTS := ["click", "confirm", "denied", "purchase", "ready", "ability_end", "crunch", "hit", "hurt", "pickup",
 	"powerup", "flame", "railgun", "alarm", "wind", "streak", "count", "count_go", "win", "lose", "incoming", "incoming_hit", "boom_nuke",
 	"ab_smoke", "ab_dash", "ab_toxic", "ab_riptide", "ab_zap", "ab_charge", "ab_roar", "ab_cannon", "ab_shield"]
-## Which engine each car runs (play-tested groups): the sports cars on the two race engines, the police car on a
-## V8, the Rex on a big-block truck V8, the Titan tank on a 9-cylinder radial (the engine of the Second World War tanks), the tracked Reaper and the Colossus
-## on their tracked loop; the Ghost on a straight-six of its own. ENGINE_TUNE nudges one car's pitch so cars sharing an engine still differ.
-const ENGINE_CLASS := {"wraith": "lfa", "toxic": "lfa", "venom": "f136", "ghost": "m52", "megalodon": "f136",
-	"siren": "ls", "rex": "c454", "titan": "radial", "reaper": "tank", "colossus": "tank"}
-const ENGINE_TUNE := {"toxic": 0.94, "venom": 1.06, "megalodon": 0.88, "titan": 0.95}
+## The gearbox, exhaust balance and pitch are independent of the driving physics.
+const ENGINE_CLASS := {"wraith": "sport", "toxic": "sport", "venom": "sport", "ghost": "street",
+	"megalodon": "street", "siren": "muscle", "rex": "heavy", "titan": "heavy",
+	"reaper": "tank", "colossus": "tank"}
+const ENGINE_TUNE := {"wraith": 1.09, "toxic": 1.02, "venom": 1.16, "ghost": 1.0, "megalodon": 0.89,
+	"siren": 0.96, "rex": 0.85, "titan": 0.76, "reaper": 1.0, "colossus": 0.9}
+const DRIVES := {
+	"sport": {"gears": [0.29, 0.55, 0.79, 1.0], "body": "motor_cruise", "exhaust": 0.74},
+	"street": {"gears": [0.34, 0.62, 0.85, 1.0], "body": "motor_cruise", "exhaust": 0.58},
+	"muscle": {"gears": [0.36, 0.67, 1.0], "body": "motor_coast", "exhaust": 0.82},
+	"heavy": {"gears": [0.4, 0.71, 1.0], "body": "motor_coast", "exhaust": 0.46},
+	"tank": {"gears": [0.3, 0.6, 0.82, 1.0], "body": "eng_tank_loop", "exhaust": 0.0},
+}
+const ENGINE_VOICES := 4
 const WORLD_VOICES := 28
 const UI_VOICES := 8
 const GUN_VOICES := 10
@@ -31,13 +39,23 @@ var _world_t: Array[float] = []
 var _ui: Array[AudioStreamPlayer] = []
 var _ui_i := 0
 var _engine_layers: Array[AudioStreamPlayer] = []
-var _engine_class := "lfa"
+var _engine_class := "street"
+var _drive: Dictionary = DRIVES.street
 var _tune := 1.0
 var _engine_on := false
 var _gear := 1
 var _rpm := 0.0
 var _load_amt := 0.0
 var _shift_t := 0.0
+var _scrub: AudioStreamPlayer
+var _gear_hit: AudioStreamPlayer
+var _near: AudioStreamPlayer3D
+var _near_car: Car
+var _near_gain := 0.0
+var _scrub_gain := 0.0
+var _gear_hold := 0.0
+var _shaft_speed := 0.0
+var _release_t := 0.0
 var _music: AudioStreamPlayer
 var _music_id := ""
 var _guns_playing := 0
@@ -53,9 +71,11 @@ func _ready() -> void:
 			_load(n)
 	for n in ONESHOTS:
 		_load(n)
-	var tl := _load("eng_tank_loop")
-	if tl is AudioStreamOggVorbis:
-		tl.loop = true
+	for name in ["eng_tank_loop", "motor_idle", "motor_coast", "motor_cruise", "motor_pull",
+			"motor_roar", "motor_rumble", "motor_gravel"]:
+		var loop := _load(name)
+		if loop is AudioStreamOggVorbis:
+			loop.loop = true
 	for i in WORLD_VOICES:
 		var p := AudioStreamPlayer3D.new()
 		p.bus = "SFX"
@@ -77,6 +97,17 @@ func _ready() -> void:
 		e.bus = "SFX"
 		add_child(e)
 		_engine_layers.append(e)
+	_scrub = AudioStreamPlayer.new()
+	_gear_hit = AudioStreamPlayer.new()
+	_near = AudioStreamPlayer3D.new()
+	for e in [_scrub, _gear_hit, _near]:
+		e.bus = "SFX"
+		add_child(e)
+	_scrub.stream = streams.motor_gravel
+	_gear_hit.stream = _load("motor_shift")
+	_near.max_distance = 50.0
+	_near.unit_size = 12.0
+	_near.panning_strength = 1.15
 	_music = AudioStreamPlayer.new()
 	_music.bus = "Music"
 	add_child(_music)
@@ -88,6 +119,8 @@ func _process(dt: float) -> void:
 
 
 func _load(n: String) -> AudioStream:
+	if streams.has(n):
+		return streams[n]
 	for ext in [".ogg", ".mp3", ".wav"]:
 		var path: String = DIR + n + ext
 		if ResourceLoader.exists(path):
@@ -221,174 +254,189 @@ func incoming_hit(pos: Vector3, vol := 1.0) -> void:
 
 
 # ---------- engine ----------
-# Most cars run on engines rendered with Engine Simulator (AngeTheGreat, MIT licence): every engine was held on a
-# dynamometer at seven speeds, once with the throttle open (on load) and once closed (off load), plus idle. In
-# game a simulated rev counter and gearbox give the engine speed; the two recorded speeds either side of it
-# crossfade and are re-pitched to it, and the throttle blends on-load into off-load, so the engine pulls through
-# the gears, drops on each shift, and burbles when the pedal is lifted, like a racing game.
-# The tracked machines keep their single recorded loop ("tank"), re-pitched the same way.
-
-## Recorded engines: the speeds each was held at (rpm), its idle and where the game's rev range tops out.
-const REV := {
-	"lfa": {"rpms": [1400, 2600, 3800, 5000, 6300, 7600, 8800], "idle": 780.0, "top": 8600.0, "vol": 0.95,
-		"gears": [0.16, 0.31, 0.47, 0.63, 0.8, 1.0]},
-	"f136": {"rpms": [1400, 2600, 3800, 5000, 6300, 7600, 8800], "idle": 1010.0, "top": 8600.0, "vol": 0.95,
-		"gears": [0.16, 0.31, 0.47, 0.63, 0.8, 1.0]},
-	"ls": {"rpms": [1000, 1800, 2600, 3500, 4400, 5300, 6300], "idle": 640.0, "top": 6200.0, "vol": 1.0,
-		"gears": [0.17, 0.35, 0.55, 0.77, 1.0]},
-	"c454": {"rpms": [1000, 1700, 2400, 3100, 3800, 4500, 5300], "idle": 950.0, "top": 5200.0, "vol": 1.0,
-		"gears": [0.18, 0.38, 0.6, 0.8, 1.0]},
-	"m52": {"rpms": [1000, 1800, 2700, 3600, 4600, 5600, 6700], "idle": 900.0, "top": 6600.0, "vol": 1.0,
-		"gears": [0.16, 0.33, 0.52, 0.74, 1.0]},
-	"radial": {"rpms": [900, 1250, 1600, 1950, 2300, 2650, 2950], "idle": 820.0, "top": 2900.0, "vol": 1.0,
-		"gears": [0.25, 0.5, 0.75, 1.0]},
-}
-## The old single-loop engine (the tracked machines).
-const TANK := {"idle": 0.82, "top": 1.45, "gears": [0.25, 0.5, 0.75, 1.0]}
-const ENGINE_VOICES := 15   # idle + 7 speeds x on/off
-
-
-func _engine_streams(id: String) -> Array:
-	# [rpm, stream] pairs for on and off load, idle first (it serves as both)
-	var r: Dictionary = REV[id]
-	var idle := _load("eng_%s_idle" % id)
-	var on := [[r.idle, idle]]
-	var off := [[r.idle, idle]]
-	for rpm in r.rpms:
-		on.append([float(rpm), _load("eng_%s_%d_on" % [id, rpm])])
-		off.append([float(rpm), _load("eng_%s_%d_off" % [id, rpm])])
-	for list in [on, off]:
-		for e in list:
-			if e[1] is AudioStreamOggVorbis:
-				e[1].loop = true
-	return [on, off]
-
-
-var _rev_on: Array = []
-var _rev_off: Array = []
-
 
 func engine_start(car_id: String) -> void:
-	_engine_class = ENGINE_CLASS.get(car_id, "lfa")
+	engine_stop()
+	_engine_class = ENGINE_CLASS.get(car_id, "street")
+	_drive = DRIVES[_engine_class]
 	_tune = ENGINE_TUNE.get(car_id, 1.0)
-	for p in _engine_layers:
-		p.stop()
-		p.stream = null
-	_rev_on = []
-	_rev_off = []
-	if _engine_class == "tank":
-		var p := _engine_layers[0]
-		p.stream = streams.get("eng_tank_loop")
-		p.volume_db = -60.0
-		p.play(randf() * 0.4)
-	else:
-		var lists := _engine_streams(_engine_class)
-		_rev_on = lists[0]
-		_rev_off = lists[1]
-		# voice 0 = idle, then 7 on-load, then 7 off-load
-		var all: Array = [_rev_on[0]] + _rev_on.slice(1) + _rev_off.slice(1)
-		for i in all.size():
-			var p := _engine_layers[i]
-			p.stream = all[i][1]
-			p.volume_db = -80.0
-			p.play(randf() * 1.2)
-			p.stream_paused = true
 	_gear = 1
 	_rpm = 0.0
 	_load_amt = 0.0
 	_shift_t = 0.0
+	_gear_hold = 0.0
+	_shaft_speed = 0.0
+	_release_t = 0.0
+	_scrub_gain = 0.0
 	_engine_on = true
+	# Keep the tracked vehicles' original recording. Start muted and fade in on the first update.
+	var layers := [_drive.body] if _engine_class == "tank" else ["motor_idle", _drive.body, "motor_pull", "motor_roar"]
+	for i in layers.size():
+		var p := _engine_layers[i]
+		p.stream = streams[layers[i]]
+		p.volume_db = -80.0
+		p.play()
+		p.stream_paused = true
 
 
-## throttle -1..1 and speed as a fraction of top speed (negative when reversing); called once a frame.
-func engine_set(throttle: float, speed_frac: float, dt: float) -> void:
+## throttle -1..1 and speed as a fraction of top speed (negative when reversing).
+func engine_set(throttle: float, speed_frac: float, dt: float, slip := 0.0, airborne := false, boost := false) -> void:
 	if not _engine_on or dt <= 0.0:
 		return
-	var c: Dictionary = TANK if _engine_class == "tank" else REV[_engine_class]
-	var b: Array = c.gears
-	var sp: float = min(abs(speed_frac), 1.2)
-	var th: float = abs(throttle)
-	if sp > 0.05 and signf(throttle) != signf(speed_frac):
-		th = 0.0                                       # pressing against the motion is braking, not accelerating
-	while _gear < b.size() and sp > b[_gear - 1]:
-		_gear += 1
-		_shift_t = 0.18
-	while _gear > 1 and sp < float(b[_gear - 2]) * 0.85:
-		_gear -= 1
-	var lo: float = b[_gear - 2] if _gear > 1 else 0.0
-	var frac: float = clamp((sp - lo) / (float(b[_gear - 1]) - lo), 0.0, 1.1)
-	var target: float = (0.08 + 0.92 * frac) if _gear == 1 else (0.45 + 0.55 * frac)
-	if sp < 0.1 and th > 0.1:
-		target = max(target, 0.7 * th)                 # revving standing still
-	if sp < 0.03 and th < 0.1:
-		target = 0.0                                   # idle
-	_shift_t -= dt
-	if _shift_t > 0.0:
-		th = 0.0                                       # the throttle lifts for the shift: off-load burble
-	var rate := 3.2 if target < _rpm else 1.4
-	_rpm += clamp(target - _rpm, -rate * dt, rate * dt)
-	_load_amt += (th - _load_amt) * min(1.0, dt * 10.0)
+	var sp := minf(absf(speed_frac), 1.15)
+	var braking := sp > 0.05 and speed_frac * throttle < 0.0
+	var th := 0.0 if braking else minf(absf(throttle), 1.0)
+	_update_rev(sp, th, speed_frac < -0.02, airborne, boost, dt)
+	_update_tyres(sp, absf(slip), braking, airborne, dt)
 	if _engine_class == "tank":
-		var f: float = c.idle * pow(c.top / c.idle, _rpm)
-		var p := _engine_layers[0]
-		p.pitch_scale = clamp(f * _tune, 0.3, 3.0)
-		p.volume_db = linear_to_db((0.5 + 0.3 * _load_amt + 0.2 * _rpm) * 0.62)
+		_voice(0, 0.31 + 0.19 * _load_amt + 0.12 * _rpm, lerpf(0.82, 1.45, _rpm))
 		return
-	var rpm: float = c.idle * pow(c.top / c.idle, _rpm)
-	var vol: float = c.vol * (0.75 if _shift_t > 0.0 else 1.0)
-	# weights along the recorded speeds (in log rpm), then split between on and off load
-	var n: int = _rev_on.size()
-	var w := PackedFloat32Array()
-	w.resize(n)
-	var lr := log(rpm)
-	if rpm <= _rev_on[0][0]:
-		w[0] = 1.0
-	elif rpm >= _rev_on[n - 1][0]:
-		w[n - 1] = 1.0
-	else:
-		for i in n - 1:
-			var r0: float = _rev_on[i][0]
-			var r1: float = _rev_on[i + 1][0]
-			if rpm >= r0 and rpm < r1:
-				var t: float = (lr - log(r0)) / (log(r1) - log(r0))
-				w[i] = cos(t * PI * 0.5)
-				w[i + 1] = sin(t * PI * 0.5)
-				break
-	var on_w: float = sqrt(_load_amt)
-	var off_w: float = sqrt(1.0 - _load_amt)
-	for i in n:
-		var pitch: float = clamp(rpm * _tune / float(_rev_on[i][0]), 0.25, 4.0)
-		if i == 0:
-			_voice(_engine_layers[0], w[0] * vol * 1.7, pitch)   # idle was recorded much quieter than load
-		else:
-			_voice(_engine_layers[i], w[i] * on_w * vol, pitch)
-			_voice(_engine_layers[i + n - 1], w[i] * off_w * vol, pitch)
+	# At light load, the lower engine tone carries through. Pressing the pedal opens
+	# the exhaust. The body and both overtones rise together through each gear.
+	var running := smoothstep(0.06, 0.50, _rpm)
+	var pull := smoothstep(0.24, 0.78, _rpm)
+	var top := smoothstep(0.54, 0.99, _rpm)
+	var load_gain := 0.18 + 0.82 * _load_amt
+	var exhaust: float = _drive.exhaust * top * load_gain
+	var body := 0.42 + _load_amt * 0.20 - pull * _load_amt * 0.26
+	var note := 0.59 + 0.95 * _rpm
+	_voice(0, 0.40 * sqrt(1.0 - running), 0.96 + _rpm * 0.95)
+	_voice(1, body * sqrt(running), note)
+	_voice(2, pull * load_gain * (0.68 - 0.38 * exhaust), 0.79 * note)
+	_voice(3, exhaust, 0.67 * note)
 
 
-func _voice(p: AudioStreamPlayer, gain: float, pitch: float) -> void:
+func _update_rev(sp: float, th: float, reversing: bool, airborne: bool, boost: bool, dt: float) -> void:
+	# Smooth the road-speed jumps caused by a boost or impact before selecting a gear.
+	var gears: Array = _drive.gears
+	_shaft_speed = move_toward(_shaft_speed, sp, dt * (0.43 if sp > _shaft_speed else 1.9))
+	_gear_hold = maxf(0.0, _gear_hold - dt)
+	_shift_t = maxf(0.0, _shift_t - dt)
+	_release_t = maxf(0.0, _release_t - dt)
+	var before := _gear
+	if reversing or sp < 0.04:
+		_gear = 1
+	elif not airborne:
+		while _gear > 1 and sp < float(gears[_gear - 2]) * 0.68:
+			_gear -= 1
+		if _gear_hold <= 0.0 and _gear < gears.size() and minf(sp, _shaft_speed) > gears[_gear - 1]:
+			_gear += 1
+			_shift_t = 0.09 if boost else 0.13
+			_gear_hold = 0.4
+	if _gear < before:
+		_shift_t = 0.0
+		_gear_hold = 0.19
+	# One short exhaust release when the engine unloads. Ignore pedal chatter.
+	var upshift := _gear > before
+	var unloading := _load_amt > 0.6 and _rpm > 0.54 and (upshift or th < 0.16)
+	if _engine_class != "tank" and _release_t <= 0.0 and unloading:
+		_release_t = 0.46
+		_gear_hit.pitch_scale = _tune * (0.84 + 0.32 * _rpm)
+		_gear_hit.volume_db = -11.0 if upshift else -8.0
+		_gear_hit.play()
+	var ratio := _shaft_speed / (0.56 if reversing else float(gears[_gear - 1]))
+	var target := clampf(0.87 * ratio + th * 0.12, 0.0, 1.0)
+	target = maxf(target, th * (0.94 if airborne else 0.23))
+	if boost:
+		target = maxf(target, 0.84)
+	if _shift_t > 0.0:
+		th *= 0.22
+		target *= 0.89
+	var response := 16.0 if _shift_t > 0.0 else (7.5 if target > _rpm else 5.0)
+	_rpm = lerpf(_rpm, target, 1.0 - exp(-dt * response))
+	_load_amt = lerpf(_load_amt, th, 1.0 - exp(-dt * 12.0))
+
+
+func _update_tyres(sp: float, slip: float, braking: bool, airborne: bool, dt: float) -> void:
+	var rub := maxf(smoothstep(0.10, 0.64, slip), 0.65 if braking else 0.0)
+	var road := 0.0 if airborne else smoothstep(0.04, 0.57, sp) * (0.04 + 0.26 * rub)
+	_scrub_gain = lerpf(_scrub_gain, road, 1.0 - exp(-dt * 12.0))
+	if _scrub_gain > 0.005:
+		_scrub.volume_db = linear_to_db(_scrub_gain)
+		_scrub.pitch_scale = 0.67 + 0.31 * sp + 0.09 * rub
+		if not _scrub.playing:
+			_scrub.play()
+	elif _scrub.playing:
+		_scrub.stop()
+
+
+func _voice(index: int, gain: float, pitch: float) -> void:
+	var p := _engine_layers[index]
 	if gain < 0.004:
 		if not p.stream_paused:
-			p.stream_paused = true
 			p.volume_db = -80.0
+			p.stream_paused = true
 		return
-	p.stream_paused = false
-	p.pitch_scale = pitch
+	p.pitch_scale = pitch * _tune
 	p.volume_db = linear_to_db(gain)
+	if p.stream_paused:
+		p.stream_paused = false
+
+
+## One spatial engine for close passes. Hysteresis and a short fade protect the
+## listener from rapid source switching when several opponents cross paths.
+func traffic(driver: Car, cars: Array[Car], dt: float) -> void:
+	if not _engine_on:
+		return
+	var next: Car
+	var best := 28.0 * 28.0
+	for c in cars:
+		if c == driver or not c.alive or c.hide_t > 0.0:
+			continue
+		var d := c.position.distance_squared_to(driver.position)
+		if c == _near_car:
+			d *= 0.76
+		if d < best:
+			next = c
+			best = d
+	if next != _near_car:
+		_near_gain = move_toward(_near_gain, 0.0, dt * 4.0)
+		_near.volume_db = linear_to_db(maxf(0.0001, _near_gain))
+		if _near_gain > 0:
+			return
+		_near.stop()
+		_near_car = next
+		if next:
+			var kind: String = ENGINE_CLASS.get(next.data.id, "street")
+			_near.stream = streams.motor_rumble if kind in ["street", "muscle"] else streams[DRIVES[kind].body]
+			_near.global_position = next.position
+			_near.play()
+	if next:
+		var k := clampf(absf(next.speed) / next.stats.max_speed, 0.0, 1.15)
+		_near.global_position = next.position
+		_near.pitch_scale = (0.74 + k * 0.51) * float(ENGINE_TUNE.get(next.data.id, 1.0))
+		_near_gain = move_toward(_near_gain, (0.11 + k * 0.23) * (1.0 - best / 784.0), dt * 2.5)
+		_near.volume_db = linear_to_db(maxf(0.0001, _near_gain))
 
 
 func engine_stop() -> void:
 	_engine_on = false
+	_near_car = null
+	_near_gain = 0.0
+	_near.stop()
+	_gear_hit.stop()
+	_scrub.stop()
 	for p in _engine_layers:
 		p.stop()
 
 
 # ---------- music ----------
 
+const MUSIC := {"lobby": "res://assets/music/lobby.mp3", "match": "res://assets/sfx/music_match.ogg"}
+
+
+func has_music() -> bool:
+	return ResourceLoader.exists(MUSIC.lobby) or ResourceLoader.exists(MUSIC.match)
+
+
 func music(id: String) -> void:
 	if id == _music_id and _music.playing:
 		return
 	_music_id = id
-	var path := "res://assets/music/lobby.mp3" if id == "lobby" else "res://assets/sfx/music_match.ogg"
+	var path: String = MUSIC[id]
+	if not ResourceLoader.exists(path):
+		music_stop()
+		return
 	var s = load(path)
 	if s is AudioStreamMP3 or s is AudioStreamOggVorbis:
 		s.loop = true

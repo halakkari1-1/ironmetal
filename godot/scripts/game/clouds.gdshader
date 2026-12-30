@@ -15,29 +15,29 @@ uniform float opacity = 0.9;
 varying vec3 dir;
 
 void vertex() {
-	dir = normalize(VERTEX);
+	dir = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz - CAMERA_POSITION_WORLD;
 }
 
 float dens(vec2 uv, float t) {
-	float a = texture(noise_tex, uv * 0.35 + vec2(t, t * 0.3)).r;
-	float b = texture(noise_tex, uv * 0.9 - vec2(t * 1.6, -t * 0.5)).g;
-	return a * 0.72 + b * 0.38;
+	vec2 mass = texture(noise_tex, uv * 0.36 + vec2(t, t * 0.26)).rg;
+	vec2 p = uv + (mass - 0.5) * 0.19;
+	float billows = texture(noise_tex, p * 1.07 + vec2(1.9, 0.45) * t).g;
+	return dot(mass, vec2(0.65, 0.13)) + billows * 0.28;
 }
 
 void fragment() {
 	vec3 d = normalize(dir);
-	if (d.y < 0.01) { discard; }
-	// a flat cloud deck seen in perspective: far clouds bunch up towards the horizon
-	vec2 uv = d.xz / (d.y + 0.12);
-	float t = TIME * 0.004 * speed;
-	float den = dens(uv, t);
-	float th = mix(0.72, 0.4, cover);
-	float a = smoothstep(th, th + 0.2, den);
-	// thinner towards the sun = lit edge
-	vec2 off = normalize(sun_dir.xz + vec2(0.0001)) * 0.08;
-	float towards = dens(uv + off, t);
-	float lit = clamp(0.55 + (den - towards) * 5.0, 0.0, 1.0);
-	float sunward = pow(max(dot(d, normalize(sun_dir)), 0.0), 4.0);
-	ALBEDO = mix(shade_color, lit_color, lit) + lit_color * sunward * 0.5;
-	ALPHA = a * opacity * smoothstep(0.01, 0.12, d.y);
+	vec2 uv = d.xz / (max(d.y, 0.0) + 0.33);
+	float t = TIME * 0.0024 * speed;
+	float detail = texture(noise_tex, uv * 2.7 + vec2(t * 4.1, t)).r;
+	float den = dens(uv, t) + 0.072 * (detail - 0.5);
+	float th = mix(0.67, 0.36, cover);
+	float body = smoothstep(th - 0.055, th + 0.16, den);
+	vec2 off = normalize(sun_dir.xz + vec2(0.0001)) * 0.065;
+	float light = smoothstep(-0.13, 0.15, den - dens(uv + off, t));
+	float halo = pow(max(dot(d, normalize(sun_dir)), 0.0), 5.0);
+	float edge = 1.0 - smoothstep(th, th + 0.19, den);
+	ALBEDO = mix(shade_color, lit_color, 0.11 + light * 0.47 + edge * 0.36)
+		+ lit_color * halo * (0.16 + edge * 0.98);
+	ALPHA = body * opacity * smoothstep(0.015, 0.17, d.y);
 }

@@ -30,6 +30,8 @@ var rz := 0.0
 var srx := 0.0
 var srz := 0.0
 var steer_s := 0.0
+var slip := 0.0  # yaw difference between the chassis and the direction of travel
+var rut_depth := 0.0  # extra compression at the tyres, away from the centre line
 var hp := 100.0
 var max_hp := 100.0
 var alive := true
@@ -88,6 +90,9 @@ var trail_fx: GPUParticles3D
 var flash: MeshInstance3D
 var _flash_t := 0.0
 var _materials: Array = []
+static var _contact_tex: GradientTexture2D
+static var _charred := {}
+var _contact: Decal
 
 
 func setup(car_data: Dictionary, scene: PackedScene) -> void:
@@ -103,6 +108,7 @@ func setup(car_data: Dictionary, scene: PackedScene) -> void:
 	hit_r = rad + half_len * 0.6 + 0.35
 	roof = Vector3(0, dims.y * 0.97, -dims.z * 0.12)
 	_make_flash()
+	_contact_shadow()
 	if data.special.id == "shield":
 		bubble = MeshInstance3D.new()
 		var sp := SphereMesh.new()
@@ -122,6 +128,29 @@ func setup(car_data: Dictionary, scene: PackedScene) -> void:
 		bubble.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		bubble.visible = false
 		add_child(bubble)
+
+
+## Soft contact underneath the chassis, including on hills. Keep the projection shallow
+## so a car jumping off a ramp doesn't leave a floating black oval.
+func _contact_shadow() -> void:
+	if not _contact_tex:
+		var gradient := Gradient.new()
+		gradient.offsets = PackedFloat32Array([0.0, 0.48, 1.0])
+		gradient.colors = PackedColorArray([Color(0, 0, 0, 0.86), Color(0, 0, 0, 0.62), Color(0, 0, 0, 0)])
+		_contact_tex = GradientTexture2D.new()
+		_contact_tex.width = 64
+		_contact_tex.height = 64
+		_contact_tex.gradient = gradient
+		_contact_tex.fill = GradientTexture2D.FILL_RADIAL
+		_contact_tex.fill_from = Vector2(0.5, 0.5)
+		_contact_tex.fill_to = Vector2(1, 0.5)
+	_contact = Decal.new()
+	_contact.texture_albedo = _contact_tex
+	_contact.size = Vector3(dims.x * 1.55, 0.8, dims.z * 1.35)
+	_contact.distance_fade_enabled = true
+	_contact.distance_fade_begin = 26
+	_contact.distance_fade_length = 18
+	add_child(_contact)
 
 
 ## Instances the model and scales it to the car's real length. Meshy models face -X, so their length is along X.
@@ -582,10 +611,10 @@ func _process(dt: float) -> void:
 
 ## Updates the damage smoke, fire and the dust trail from the car's state.
 func update_fx(map_dusty: bool) -> void:
-	var dmg := hp / max_hp if alive else 0.0
-	smoke_fx.emitting = dmg < 0.4 or (not alive and death_t < 8)
-	fire_fx.emitting = dmg < 0.2 or (not alive and death_t < 5)
-	dust_fx.emitting = alive and abs(speed) > (8.0 if map_dusty else 12.0)
+	_contact.visible = alive and not air
+	smoke_fx.emitting = hp < max_hp * 0.4 if alive else death_t < 8
+	fire_fx.emitting = hp < max_hp * 0.2 if alive else death_t < 5
+	dust_fx.emitting = alive and not air and (abs(slip) > 0.14 or abs(speed) > (8.0 if map_dusty else 12.0))
 	dust_fx2.emitting = dust_fx.emitting
 
 
@@ -619,24 +648,29 @@ func label() -> String:
 
 
 func world_point(local: Vector3) -> Vector3:
-	return Vector3(x, 0, z) + local.rotated(Vector3.UP, heading)
+	return Vector3(x, y, z) + local.rotated(Vector3.UP, heading)
 
 
 func forward() -> Vector3:
 	return Vector3(sin(heading), 0, cos(heading))
 
 
-## Blackens a destroyed car.
+## Keep a single burnt version of each source material. Reusing it across wheels
+## and matches avoids allocating and freeing overrides while rendering a wreck.
 func wreck() -> void:
 	for mi in _materials:
 		var m: MeshInstance3D = mi
+		if m.material_override:
+			continue  # the tracked vehicles' belt has its own opaque override
 		for i in m.get_surface_override_material_count():
 			var base: Material = m.get_active_material(i)
 			if base is BaseMaterial3D:
-				var c: BaseMaterial3D = base.duplicate()
-				c.albedo_color = c.albedo_color * Color(0.2, 0.18, 0.17)
-				c.emission_enabled = false
-				m.set_surface_override_material(i, c)
+				if not _charred.has(base):
+					var c: BaseMaterial3D = base.duplicate()
+					c.albedo_color *= Color(0.2, 0.18, 0.17)
+					c.emission_enabled = false
+					_charred[base] = c
+				m.set_surface_override_material(i, _charred[base])
 
 
 func restore() -> void:
@@ -646,7 +680,7 @@ func restore() -> void:
 			m.set_surface_override_material(i, pbr_material(data) if data.has("pbr") else null)
 
 
-func _aabb(n: Node3D) -> AABB:
+static func _aabb(n: Node3D) -> AABB:
 	var out := AABB()
 	var first := true
 	for mi in n.find_children("*", "MeshInstance3D", true, false):

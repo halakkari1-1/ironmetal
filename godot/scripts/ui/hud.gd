@@ -50,6 +50,7 @@ var _btn_fire: TouchButton
 var _btn_rocket: TouchButton
 var _btn_special: TouchButton
 var _btn_boost: TouchButton
+var _btn_drift: TouchButton
 var _btn_cam: TouchButton
 var _reticle: Control           # brackets round the enemy the guns are locked on
 var _ret_car: Car
@@ -87,21 +88,32 @@ func _ready() -> void:
 # ---------- layout ----------
 
 func _build_top_left() -> void:
+	var panel := PanelContainer.new()
+	var style := UI._flat(Color(0.035, 0.045, 0.055, 0.79), 5, 0)
+	style.border_width_left = 4
+	style.border_color = UI.ACCENT
+	style.content_margin_left = 16
+	style.content_margin_right = 14
+	style.content_margin_top = 5
+	style.content_margin_bottom = 6
+	panel.add_theme_stylebox_override("panel", style)
+	panel.position = Vector2(24, 14)
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(panel)
 	var box := UI.vbox(4)
-	box.position = Vector2(24, 16)
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_root.add_child(box)
+	panel.add_child(box)
 	var row := UI.hbox(12)
 	_name = UI.label("", 22, UI.TEXT, UI.font_head)
 	row.add_child(_name)
 	box.add_child(row)
 	_hp_back = Panel.new()
-	_hp_back.custom_minimum_size = Vector2(340, 14)
-	_hp_back.add_theme_stylebox_override("panel", UI._flat(Color(0, 0, 0, 0.45), 7, 1))
+	_hp_back.custom_minimum_size = Vector2(255, 8)
+	_hp_back.add_theme_stylebox_override("panel", UI._flat(Color.WHITE * 0.24, 1, 0))
 	_hp_ghost = Panel.new()
-	_hp_ghost.add_theme_stylebox_override("panel", UI._flat(Color(1, 0.9, 0.7, 0.55), 7, 0))
+	_hp_ghost.add_theme_stylebox_override("panel", UI._flat(Color(1, 0.9, 0.7, 0.55), 1, 0))
 	_hp_fill = Panel.new()
-	_hp_fill.add_theme_stylebox_override("panel", UI._flat(UI.GOOD, 7, 0))
+	_hp_fill.add_theme_stylebox_override("panel", UI._flat(UI.GOOD, 1, 0))
 	_hp_back.add_child(_hp_ghost)
 	_hp_back.add_child(_hp_fill)
 	box.add_child(_hp_back)
@@ -112,13 +124,20 @@ func _build_top_left() -> void:
 	row2.add_child(_lives)
 	box.add_child(row2)
 	_timer = UI.label("", 22, UI.TEXT, UI.font_head)
-	box.add_child(_timer)
+	_timer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_timer.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	row2.add_child(_timer)
 	_power_label = UI.label("", 18, Color("8fc4ff"), UI.font_head)
 	box.add_child(_power_label)
 
 
 func _build_top_center() -> void:
-	var p := UI.panel(0.5)
+	var p := UI.panel(0.78)
+	var style := p.get_theme_stylebox("panel") as StyleBoxFlat
+	style.set_corner_radius_all(5)
+	style.shadow_size = 0
+	style.border_width_bottom = 3
+	style.border_color = UI.ACCENT
 	p.anchor_left = 0.5
 	p.anchor_right = 0.5
 	p.offset_top = 14
@@ -135,6 +154,7 @@ func _build_top_right() -> void:
 	_minimap = Control.new()
 	_minimap.custom_minimum_size = Vector2(MAP_PX, MAP_PX)
 	_minimap.size = Vector2(MAP_PX, MAP_PX)
+	_minimap.clip_contents = true
 	_minimap.anchor_left = 1.0
 	_minimap.anchor_right = 1.0
 	_minimap.offset_left = -MAP_PX - 96
@@ -213,6 +233,7 @@ func _build_controls() -> void:
 	_btn_rocket = TouchButton.make(I18n.t("RKT"), ControlsEditor.BASE.rocket, Color("e8e0d0"))
 	_btn_special = TouchButton.make("", ControlsEditor.BASE.special, UI.GOOD)
 	_btn_boost = TouchButton.make(I18n.t("BOOST"), ControlsEditor.BASE.boost, ControlsEditor.BOOST_COLOR)
+	_btn_drift = TouchButton.make(I18n.t("DRIFT"), ControlsEditor.BASE.drift, UI.ACCENT_2)
 	_btn_cam = TouchButton.make("", 62, Color("e8e0d0"))
 	_btn_pause = TouchButton.make("II", 62, Color("e8e0d0"))
 	_reticle = Control.new()
@@ -224,7 +245,7 @@ func _build_controls() -> void:
 	_numbers.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_numbers.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_root.add_child(_numbers)
-	for b in [_btn_fire, _btn_rocket, _btn_special, _btn_boost, _btn_cam, _btn_pause]:
+	for b in [_btn_fire, _btn_rocket, _btn_special, _btn_boost, _btn_drift, _btn_cam, _btn_pause]:
 		_root.add_child(b)
 	_root.resized.connect(_place_controls)
 	_place_controls()
@@ -235,7 +256,7 @@ func _place_controls() -> void:
 	var w := _root.size.x
 	var h := _root.size.y
 	var L := ControlsEditor.current()
-	for pair in [[_btn_fire, "fire"], [_btn_rocket, "rocket"], [_btn_special, "special"], [_btn_boost, "boost"]]:
+	for pair in [[_btn_fire, "fire"], [_btn_rocket, "rocket"], [_btn_special, "special"], [_btn_boost, "boost"], [_btn_drift, "drift"]]:
 		var b: TouchButton = pair[0]
 		var p: Array = L[pair[1]]
 		var d: float = ControlsEditor.BASE[pair[1]] * float(p[2])
@@ -281,7 +302,7 @@ func _input(e: InputEvent) -> void:
 
 func _on_touch(idx: int, pos: Vector2, pressed: bool) -> void:
 	if pressed:
-		for b in [_btn_pause, _btn_cam, _btn_fire, _btn_rocket, _btn_special, _btn_boost]:
+		for b in [_btn_pause, _btn_cam, _btn_fire, _btn_rocket, _btn_special, _btn_boost, _btn_drift]:
 			if b.hit(pos):
 				_touch_btn[idx] = b
 				b.down = true
@@ -347,13 +368,32 @@ func _cam_label_set(m: String) -> void:
 	_btn_cam.queue_redraw()
 
 
-## Turns the stick (and keys on a computer) into throttle and steering for the chosen control scheme.
-func _apply_input() -> void:
+func release_controls() -> void:
+	_stick_id = -1
+	_jx = 0.0
+	_jy = 0.0
+	_look_id = -1
+	_stick_base.visible = false
+	_keys.clear()
+	_gun = false
+	for button in _touch_btn.values():
+		button.down = false
+	_touch_btn.clear()
+	match_.drifting = false
+	match_.look_hold(false)
+	match_.set_input(0, 0, false)
+
+
+## Consume touch and keyboard input before movement, including on the first frame after countdown.
+func apply_input() -> void:
+	if not is_processing_input():
+		return
 	var k := func(code) -> bool: return _keys.get(code, false)
 	var th := (1.0 if k.call(KEY_W) or k.call(KEY_UP) else 0.0) - (1.0 if k.call(KEY_S) or k.call(KEY_DOWN) else 0.0)
 	var st := (1.0 if k.call(KEY_A) or k.call(KEY_LEFT) else 0.0) - (1.0 if k.call(KEY_D) or k.call(KEY_RIGHT) else 0.0)
 	var scheme: String = Save.state.get("scheme", "classic")
 	var p := match_.player
+	match_.drifting = _btn_drift.visible and (_btn_drift.down or k.call(KEY_CTRL))
 	if _stick_id != -1:
 		var mag: float = min(1.0, Vector2(_jx, _jy).length())
 		if scheme == "direction":  # point where you want to go; the car turns there by itself
@@ -375,8 +415,9 @@ func _apply_input() -> void:
 			st = -_jx
 			th = -1.0 if _jy > 0.55 else 1.0
 		else:  # classic: up drives, down reverses; a soft curve keeps small corrections gentle
-			th = 0.0 if abs(_jy) < 0.2 else -_jy
-			st = -sign(_jx) * pow(min(1.0, abs(_jx) * 1.2), 1.5)
+			# Keep useful throttle on a diagonal so a turn doesn't feel like braking.
+			th = -sign(_jy) * smoothstep(0.12, 0.78, abs(_jy))
+			st = -sign(_jx) * smoothstep(0.10, 0.88, abs(_jx))
 	elif scheme == "autogas" and DisplayServer.is_touchscreen_available() and match_.state == "fight":
 		th = 1.0
 		st = 0.0
@@ -392,6 +433,8 @@ func _apply_input() -> void:
 
 func on_start(m: Match) -> void:
 	match_ = m
+	_btn_drift.visible = m.mode == "last_car"
+	_lives.visible = m.mode != "last_car"
 	_name.text = m.player.label() if m.net_role != "" else m.player.data.name
 	_cam_label_set(m.cam_mode)
 	_build_map_layer()
@@ -400,11 +443,11 @@ func on_start(m: Match) -> void:
 
 
 func update_hud(m: Match, dt: float) -> void:
-	_apply_input()
 	var p := m.player
 	var frac: float = clamp(p.hp / p.max_hp, 0.0, 1.0)
-	_hp_fill.size = Vector2(340 * frac, 14)
-	_hp_ghost.size = Vector2(lerp(_hp_ghost.size.x, 340 * frac, min(1.0, dt * 3)), 14)
+	var width := _hp_back.size.x * frac
+	_hp_fill.size = Vector2(width, 8)
+	_hp_ghost.size = Vector2(lerpf(_hp_ghost.size.x, width, minf(1.0, dt * 3)), 8)
 	(_hp_fill.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = UI.GOOD if frac > 0.5 else (UI.ACCENT_2 if frac > 0.25 else UI.BAD)
 	_kills.text = I18n.t("{n} KILLS", {"n": p.kills})
 	if _lives.get_child_count() != 3:
@@ -415,10 +458,16 @@ func update_hud(m: Match, dt: float) -> void:
 	for i in 3:
 		(_lives.get_child(i) as Label).modulate.a = 1.0 if i < p.lives else 0.2
 	var tl := m.time_left()
-	_timer.text = "%d:%02d" % [int(tl) / 60, int(tl) % 60] if tl >= 0 else I18n.t("WAVE") + " %d" % m.wave
-	var alive := m.cars.filter(func(c): return m._in_play(c)).size()
+	if m.mode == "last_car":
+		_timer.text = I18n.t("{n} km/h", {"n": roundi(absf(p.speed) * 3.6)})
+	else:
+		_timer.text = "%d:%02d" % [int(tl) / 60, int(tl) % 60] if tl >= 0 else I18n.t("WAVE") + " %d" % m.wave
+	var alive := 0
 	var rank := 1
 	for c in m.cars:
+		if not m._in_play(c):
+			continue
+		alive += 1
 		if c != p and c.kills > p.kills:
 			rank += 1
 	if m.state == "waiting":
@@ -428,6 +477,10 @@ func update_hud(m: Match, dt: float) -> void:
 		for c in m.cars:
 			tk[clamp(c.team, 0, 2)] += c.kills
 		_rank.text = I18n.t("RED") + " %d  :  %d " % [tk[1], tk[2]] + I18n.t("BLUE")
+	elif m.mode == "last_car":
+		var danger := Vector2(p.x, p.z).length() > m.safe_radius
+		_rank.text = I18n.t("RETURN TO THE RING") if danger else I18n.t("{n} CARS LEFT", {"n": alive})
+		_rank.modulate = UI.BAD if danger else Color.WHITE
 	elif m.mode == "deathmatch":
 		_rank.text = I18n.t("YOU") + " %d   #%d/%d" % [p.kills, rank, alive]
 	else:
@@ -436,19 +489,16 @@ func update_hud(m: Match, dt: float) -> void:
 	if watching != p and m.state == "fight":
 		_rank.text += "   ·   " + I18n.t("Watching {a}", {"a": watching.label()})
 	_power_label.text = (I18n.t(Data.POWERS[p.power.type].name).to_upper() + " ×%d" % p.power.ammo) if not p.power.is_empty() else ""
+	_power_label.visible = not p.power.is_empty()
 	# buttons
 	_btn_rocket.badge = str(p.rockets) if p.power.is_empty() else Data.POWERS[p.power.type].short
-	_btn_rocket.queue_redraw()
 	var cd: float = clamp(p.special_cd / p.stats.special_cooldown, 0.0, 1.0)
 	_btn_special.cooldown = cd
 	_btn_special.badge = str(ceili(p.special_cd)) if p.special_cd > 0 else ""
-	_btn_special.queue_redraw()
 	_btn_boost.cooldown = clamp(p.boost_cd / Match.BOOST_CD, 0.0, 1.0)
 	_btn_boost.down = p.boost_t > 0
-	_btn_boost.queue_redraw()
 	_btn_fire.badge = I18n.t("AUTO") if bool(Save.state.get("autofire", true)) else ""
 	_btn_fire.down = _gun or p.firing
-	_btn_fire.queue_redraw()
 	_update_reticle(m, dt)
 	_update_numbers(m, dt)
 	# fades
@@ -581,7 +631,7 @@ func ensure_enemy_bars(m: Match) -> void:
 		root.add_child(back)
 		root.add_child(lives)
 		_root.add_child(root)
-		_bars[c] = {"root": root, "fill": fill, "lives": lives}
+		_bars[c] = {"root": root, "fill": fill, "lives": lives, "name": name}
 
 
 ## Each enemy's name, health and lives float right above the car. Camera.unproject_position already gives
@@ -601,13 +651,17 @@ func _update_bars(m: Match) -> void:
 			b.root.visible = false
 			continue
 		var wp := c.global_position + Vector3.UP * (c.dims.y + 0.8)
-		if cam.is_position_behind(wp) or cam.global_position.distance_to(wp) > 110:
+		var dist := cam.global_position.distance_to(wp)
+		if cam.is_position_behind(wp) or dist > 80:
 			b.root.visible = false
 			continue
 		b.root.visible = true
 		b.root.position = cam.unproject_position(wp)
 		b.fill.size.x = 90 * clamp(c.hp / c.max_hp, 0.0, 1.0)
-		var hearts := "♥ ".repeat(c.lives).strip_edges() if m.is_dm() or c.human else ""
+		var focused := c == m.player.lock or dist < 24
+		b.name.visible = focused
+		b.root.scale = Vector2.ONE if focused else Vector2(0.54, 0.58)
+		var hearts := "♥ ".repeat(c.lives).strip_edges() if focused and m.mode != "last_car" and (m.is_dm() or c.human) else ""
 		if b.lives.text != hearts:
 			b.lives.text = hearts
 
@@ -639,6 +693,10 @@ func _draw_minimap() -> void:
 	c.draw_rect(Rect2(Vector2.ZERO, Vector2(MAP_PX, MAP_PX)), Color(1, 0.85, 0.7, 0.2), false, 1.0)
 	if _map_layer:
 		c.draw_texture_rect(_map_layer, Rect2(Vector2.ZERO, Vector2(MAP_PX, MAP_PX)), false)
+	if m.mode == "last_car":
+		var radius := m.safe_radius * MAP_PX / (m.arena.half * 2)
+		if radius > 0.5:
+			c.draw_arc(Vector2.ONE * (MAP_PX * 0.5), radius, 0, TAU, 64, UI.ACCENT, 2.0, true)
 	var to := func(x: float, z: float) -> Vector2: return Vector2((x / (m.arena.half * 2) + 0.5) * MAP_PX, (z / (m.arena.half * 2) + 0.5) * MAP_PX)
 	for s in m.strikes:
 		c.draw_circle(to.call(s.x, s.z), s.r / (m.arena.half * 2) * MAP_PX, Color(1, 0.2, 0.1, 0.35))
@@ -676,9 +734,24 @@ func _update_reticle(m: Match, dt: float) -> void:
 
 ## Four red corner brackets that snap in round the locked enemy, turning slowly; they tighten and flash white on a hit.
 func _draw_reticle() -> void:
-	if _ret_car == null or match_ == null or not is_instance_valid(_ret_car):
+	if match_ == null:
 		return
 	var cam := match_.camera
+	var p := match_.player
+	if match_.mode == "last_car" and p.alive and Vector2(p.x, p.z).length() > match_.safe_radius:
+		# Point toward safety relative to the current camera, including while looking back.
+		var right := cam.global_basis.x
+		var back := cam.global_basis.z
+		var center := -Vector2(p.x, p.z)
+		var dir := Vector2(center.dot(Vector2(right.x, right.z).normalized()),
+				center.dot(Vector2(back.x, back.z).normalized())).normalized()
+		var side := dir.orthogonal() * 11.0
+		var base := Vector2(_root.size.x * 0.5, 91.0)
+		var chevron := PackedVector2Array([base + side - dir * 6, base + dir * 7, base - side - dir * 6])
+		_reticle.draw_polyline(chevron, Color(0, 0, 0, 0.7), 8.0, true)
+		_reticle.draw_polyline(chevron, UI.ACCENT_2, 4.0, true)
+	if _ret_car == null or not is_instance_valid(_ret_car):
+		return
 	var wp := _ret_car.global_position + Vector3.UP * 1.1
 	if cam.is_position_behind(wp):
 		return

@@ -1,19 +1,13 @@
 class_name Arena
 extends Node3D
 ## Builds an arena: sky, sun, ground, the concrete barrier walls, cover props with collision shapes,
-## explosive barrels, storage tanks, and the district around it — a continuous street front of warehouses
-## with ruined towers and wrecked works packed edge to edge behind, so the square is closed in on every side.
+## explosive barrels, storage tanks and an industrial skyline.
 
 const PS := 1.5   # prop scale: kit props are true-to-life, game cars are a bit oversized
 const BS := 1.7   # landmark building scale
-const BUILDING_NEAR := 80.0   # metres: front-row buildings closer than this use their detailed version
-const BUILDING_CLOSE := 42.0  # metres: closer than this (high quality only), the original model
 const WS := 1.6   # wall (jersey barrier) scale
-## Building models around the arena (assets/buildings/<id>.glb). tall: ruined tower; otherwise wide works.
-const SKYLINE := [
-	{"id": "skyscraper", "tall": true}, {"id": "spire", "tall": true}, {"id": "ascent", "tall": true},
-	{"id": "refinery", "tall": false}, {"id": "foundry", "tall": false},
-]
+## Baked building models (assets/buildings/lo). Three towers, then two works.
+const SKYLINE := ["skyscraper", "spire", "ascent", "refinery", "foundry"]
 
 var map: Dictionary
 var half := 66.0
@@ -21,14 +15,19 @@ var obstacles: Array = []   # {kind:"box"|"circle", x, z, hw, hd, rot | r, h, ba
 var spawns: Array = []      # {x, z, heading}
 var pickup_spots: Array = []
 var stacks: Array = []      # smoke columns: {pos, big}
-var blazes: Array = []      # fires in the buildings: Vector3
 var sun: DirectionalLight3D
 var env: Environment
 var barrel_mm: MultiMeshInstance3D
+const Soil := preload("res://scripts/game/soil.gd")
+var soil: Soil
+var physical_soil := true
 
 var _rng := RandomNumberGenerator.new()
 var _instances := {}        # prop name -> [Transform3D]
 var _barrels: Array = []
+const CELL := 10.0
+var _cells := {}
+var _empty: Array = []
 
 
 func R() -> float:
@@ -47,6 +46,8 @@ func build(m: Dictionary) -> void:
 		if prof:
 			print("TEST arena %s %d ms" % [str(step.get_method()), (Time.get_ticks_usec() - t0) / 1000])
 			t0 = Time.get_ticks_usec()
+	_index_cover()
+	_quality_changed()
 	for i in 10:   # room for a full multiplayer match
 		var a := float(i) / 10.0 * TAU + PI / 2
 		var sr := half * 0.72
@@ -55,6 +56,29 @@ func build(m: Dictionary) -> void:
 		var a := float(i) / 6.0 * TAU + 0.4
 		var d := half * (0.42 if i % 2 else 0.25)
 		pickup_spots.append({"x": cos(a) * d, "z": sin(a) * d, "type": "ammo" if i % 2 else "health"})
+
+
+## Static cover, padded to include the longest car. Cell lists keep insertion order and
+## reference the same dictionaries as the network roster, including destroyed barrels.
+func _index_cover() -> void:
+	_cells.clear()
+	var pad := 1.0
+	for car in Data.CARS:
+		pad = maxf(pad, car.model.length * 0.5 + 1.0)
+	for o in obstacles:
+		var radius: float = o.r if o.kind == "circle" else Vector2(o.hw, o.hd).length()
+		o.bound = radius
+		var extent := radius + pad
+		for x in range(floori((o.x - extent) / CELL), floori((o.x + extent) / CELL) + 1):
+			for z in range(floori((o.z - extent) / CELL), floori((o.z + extent) / CELL) + 1):
+				var key := Vector2i(x, z)
+				if not _cells.has(key):
+					_cells[key] = []
+				_cells[key].append(o)
+
+
+func cover_near(x: float, z: float) -> Array:
+	return _cells.get(Vector2i(floori(x / CELL), floori(z / CELL)), _empty)
 
 
 # ---------- sky, light ----------
@@ -66,6 +90,10 @@ func _quality_changed() -> void:
 		sun.directional_shadow_max_distance = Quality.tier.shadow_dist
 	if env:
 		env.glow_enabled = Quality.tier.glow
+	for l in _lights:
+		l.node.visible = Quality.tier_id != "low"
+	for prop in _prop_shadows:
+		prop.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if Quality.tier_id == "high" else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 
 func _environment() -> void:
@@ -127,7 +155,7 @@ func _environment() -> void:
 	sun.shadow_normal_bias = 1.2
 	sun.shadow_blur = 0.8
 	sun.shadow_opacity = 0.7   # shadows soft enough that nothing disappears in them
-	sun.light_angular_distance = 0.4
+	sun.light_angular_distance = 0.0
 	add_child(sun)
 	_clouds(sk)
 
@@ -170,7 +198,7 @@ func _atmosphere() -> void:
 	var cols: Array = sk.search
 	var night: bool = sk.stars > 0.5
 	var corners := [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]
-	var n := 4 if Quality.tier_id != "low" else 2
+	var n := 2 if night else 0
 	for i in n:
 		var c: Vector2 = corners[i] * (half - 2.5)
 		var pole := _mesh(_pole_mesh(), Kit.solid_material, Vector3(c.x, 0, c.y))
@@ -208,7 +236,8 @@ func _atmosphere() -> void:
 		var yaw := atan2(-c.x, -c.y)
 		_lights.append({"node": head, "base_yaw": yaw, "phase": R() * TAU, "speed": 0.25 + R() * 0.2, "kind": "search"})
 	# fires on the ground, out of the way along the walls
-	var count: int = int(sk.fires * Quality.tier.fx) if Quality.tier_id != "low" else 2
+	# These fires have collision. Their count and the RNG sequence must agree across peers.
+	var count: int = mini(sk.fires, 4)
 	var lit := 0
 	for k in count:
 		var side := int(R() * 4)
@@ -217,7 +246,7 @@ func _atmosphere() -> void:
 		ground_fires.append(pos)
 		obstacles.append({"kind": "circle", "x": pos.x, "z": pos.z, "r": 1.4, "h": 0.6})
 		add_prop("drums", pos.x + 1.6, pos.z + 0.4, R() * TAU, 0.8, false)
-		if lit < 4:
+		if night and lit < 2:
 			lit += 1
 			var ol := OmniLight3D.new()
 			ol.light_color = Color(1.0, 0.55, 0.2)
@@ -232,6 +261,8 @@ func _atmosphere() -> void:
 func _process(dt: float) -> void:
 	_t += dt
 	for l in _lights:
+		if not l.node.visible:
+			continue
 		if l.kind == "search":
 			# a slow sweep left and right of the arena centre, and a gentle nod
 			var n: Node3D = l.node
@@ -314,7 +345,7 @@ const RAMP_H := 2.3
 
 
 func height_at(x: float, z: float) -> float:
-	var h := 0.0
+	var h := soil.height(x, z) if physical_soil and soil != null else 0.0
 	for m in hills:
 		var dx: float = x - m.x
 		var dz: float = z - m.z
@@ -388,6 +419,11 @@ func _terrain() -> void:
 			"hw": RAMP_W * 0.5, "hd": 0.35, "rot": ang, "h": RAMP_H, "ramp": true})
 		_ramp_mesh(ramps[-1], ang)
 		k += 1
+	# Keep spawned crates and containers out of the approach lane, including the
+	# acceleration stretch before the clear pad at the foot of each ramp.
+	for r in ramps:
+		for distance in [22.0, 30.0]:
+			_reserved.append([r.x - r.fx * distance, r.z - r.fz * distance, 4.5])
 
 
 static var _ramp_mat: StandardMaterial3D
@@ -448,16 +484,16 @@ func _tri3(st: SurfaceTool, p: Array, uv: Array, n: Vector3) -> void:
 # oil (black and glossy) and puddles (dark and mirror-smooth, they pick up the sky and the lights).
 
 const DETAIL_PX := 1024
+var floor_mat := ShaderMaterial.new()
 
 
 func _ground() -> void:
-	var mat := ShaderMaterial.new()
+	var mat := floor_mat
 	mat.shader = load("res://scripts/game/ground.gdshader")
 	var fl: Dictionary = map.floor
 	var base := "res://assets/ground/%s_" % fl.tex
 	mat.set_shader_parameter("dirt_albedo", load(base + "color.jpg"))
 	mat.set_shader_parameter("dirt_normal", load(base + "normal.jpg"))
-	mat.set_shader_parameter("dirt_rough", load(base + "rough.jpg"))
 	mat.set_shader_parameter("concrete_tex", load("res://assets/ground/concrete047a_color.jpg"))
 	mat.set_shader_parameter("tint", Color.WHITE.lerp(map.ground, 0.15) * float(fl.bright))
 	mat.set_shader_parameter("tile", 1.0 / float(fl.tile))
@@ -468,18 +504,19 @@ func _ground() -> void:
 	mat.set_shader_parameter("grime_map", maps[0])
 	mat.set_shader_parameter("wet_map", maps[1])
 	mat.set_shader_parameter("water_map", maps[2])
+	soil = Soil.new(map, ramps, mat, physical_soil)
 	# the far ground: one big flat plane
 	var plane := PlaneMesh.new()
 	plane.size = Vector2(map.size * 4, map.size * 4)
 	var g := MeshInstance3D.new()
 	g.mesh = plane
 	g.material_override = mat
-	g.position.y = -0.03
+	g.position.y = -1.35
 	g.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(g)
 	# the arena floor: a grid lifted over the hills
 	var ext := half + 6.0
-	var step := 1.6
+	var step := 0.90 if physical_soil else 1.6
 	var n := int(ceil(ext * 2 / step))
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -500,6 +537,7 @@ func _ground() -> void:
 			var hx := hs[j * (n + 1) + min(i + 1, n)] - hs[j * (n + 1) + max(i - 1, 0)]
 			var hz := hs[min(j + 1, n) * (n + 1) + i] - hs[max(j - 1, 0) * (n + 1) + i]
 			st.set_normal(Vector3(-hx / (2 * step), 1, -hz / (2 * step)).normalized())
+			st.set_tangent(Plane(Vector3(2 * step, hx, 0).normalized(), -1.0))
 			st.add_vertex(Vector3(-ext + i * step, h0, -ext + j * step))
 	for j in n:
 		for i in n:
@@ -544,10 +582,37 @@ func _detail_maps() -> Array:
 			if li == 2 and abs(height_at(x, z)) > 0.05:
 				continue   # no puddles on hills or ramps
 			_stamp(img, _stamp_image(stamps, name), x, z, meters * px_per_m)
+		if li == 0:
+			_bake_contacts(img, px_per_m)
 		img.generate_mipmaps()   # no shimmer in the distance
 		var tex := ImageTexture.create_from_image(img)
 		out.append(tex)
 	return out
+
+
+## Bake soft ground contact into the existing grime mask. No extra render passes
+## or dynamic shadows are needed for small props on the balanced preset.
+func _bake_contacts(img: Image, scale_px: float) -> void:
+	var spot := Image.create(32, 32, false, Image.FORMAT_LA8)
+	for y in 32:
+		for x in 32:
+			var r := Vector2(x - 15.5, y - 15.5).length() / 16.0
+			spot.set_pixel(x, y, Color(1, 1, 1, 0.90 * (1.0 - smoothstep(0.34, 1.0, r))))
+	for o in obstacles:
+		if o.get("barrel", false) or o.get("ramp", false):
+			continue
+		var radius: float = o.r if o.kind == "circle" else minf(o.hw, o.hd)
+		var d := roundi((radius * 2.8 + 1.4) * scale_px)
+		var stamp := spot.duplicate()
+		stamp.resize(d, d, Image.INTERPOLATE_BILINEAR)
+		var axis := Vector2.ZERO
+		if o.kind == "box":
+			axis = Vector2(o.hw - radius, o.hd - radius).rotated(-o.rot)
+		var count := 1 + ceili(axis.length() / maxf(0.5, radius))
+		for i in count:
+			var offset := axis * (2.0 * i / maxi(1, count - 1) - 1.0)
+			var center := (Vector2(o.x, o.z) + offset + Vector2.ONE * half) * scale_px
+			img.blend_rect(stamp, Rect2i(0, 0, d, d), Vector2i(center - Vector2.ONE * d * 0.5))
 
 
 func _stamp_image(cache: Dictionary, name: String) -> Image:
@@ -594,6 +659,9 @@ func add_prop(name: String, x: float, z: float, ry := 0.0, s := 1.0, collide := 
 		obstacles.append({"kind": "box", "x": x, "z": z, "hw": hw, "hd": hd, "rot": ry, "h": sz.y})
 
 
+var _prop_shadows: Array[MultiMeshInstance3D] = []
+
+
 func _flush_props() -> void:
 	for name in _instances:
 		var list: Array = _instances[name]
@@ -606,8 +674,8 @@ func _flush_props() -> void:
 		var mi := MultiMeshInstance3D.new()
 		mi.multimesh = mm
 		mi.material_override = Kit.material
-		if Quality.tier_id != "high" and name != "barrier":
-			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if name != "barrier":
+			_prop_shadows.append(mi)
 		add_child(mi)
 	if _barrels.size():
 		var mm := MultiMesh.new()
@@ -707,8 +775,7 @@ func _district() -> void:
 	# Row 1, pressed against the barriers: stacks of coloured shipping containers and piles of burnt-out wrecks,
 	# heaped at random. Every container and every wreck model is one draw call (instanced).
 	var wreck_share: float = {"scrapyard": 0.55, "refinery": 0.2, "dustbowl": 0.4, "shanty": 0.45, "outpost": 0.3}.get(map.id, 0.35)
-	if Quality.tier_id == "low":
-		wreck_share *= 0.4   # wrecks are the heaviest part of the wall; low-end phones get mostly containers
+	wreck_share *= 0.58
 	for side in 4:
 		var span := half + D1 + 2 if side < 2 else half
 		var u := -span
@@ -725,65 +792,46 @@ func _district() -> void:
 	_skyline(edge, D1)
 
 
-func _skyline(edge: float, D1: float) -> void:
-	# Rows 2 and 3: building models packed edge to edge, alternating towers and works, overlapping slightly so
-	# no sky shows between them. Each building is its own instance (frustum culled, automatic LOD).
-	var kinds: Array = []
+## A staggered industrial skyline with gaps for the sky. Only load the baked meshes and
+## one colour map per building. These distant silhouettes don't need metal or spotlights.
+func _skyline(edge: float, depth: float) -> void:
+	var kinds := []
+	var shader: Shader = load("res://scripts/game/skyline.gdshader")
 	for k in SKYLINE:
-		var scene: PackedScene = load("res://assets/buildings/%s.glb" % k.id)
-		var probe := scene.instantiate()
-		var box := _aabb(probe)
-		probe.free()
-		# light versions with textures baked from the original (tools/buildings): "mid" ~24k triangles, "lo" ~12k,
-		# instead of the original ~100k
-		var kind := {"id": k.id, "tall": k.tall, "scene": scene, "box": box}
-		if not OS.has_environment("IM_HIPOLY"):
-			for v in ["mid", "lo"]:
-				var sfx := "_mid" if v == "mid" else ""
-				var mat := StandardMaterial3D.new()
-				mat.albedo_texture = load("res://assets/buildings/lo/%s%s_albedo.jpg" % [k.id, sfx])
-				var orm: Texture2D = load("res://assets/buildings/lo/%s%s_orm.jpg" % [k.id, sfx])
-				mat.roughness_texture = orm
-				mat.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
-				mat.metallic_texture = orm
-				mat.metallic_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_BLUE
-				mat.metallic = 0.35   # the baked metal map is noisy on these light meshes: full metal glittered
-				mat.roughness = 1.0
-				mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-				kind[v] = [load("res://assets/buildings/lo/%s%s.obj" % [k.id, sfx]), mat]
-		kinds.append(kind)
-	var tall := kinds.filter(func(k): return k.tall)
-	var wide := kinds.filter(func(k): return not k.tall)
-	var turn := 0
-	var rows := 2 if Quality.tier_id != "low" else 1
-	for row in rows:
-		var row_start := edge + D1 + 3.0 + row * 46.0
-		for side in 4:
-			var span := half + D1 + 30.0 + row * 46.0
-			var u := -span + (0.0 if row == 0 else 12.0)
-			while u < span:
-				var list: Array = tall if (turn % 2 == 0 or row == 1) else wide
-				var kind: Dictionary = list[(turn / 2) % list.size()]
-				turn += 1
-				var hgt: float = (58 + R() * 24 + row * 10) if kind.tall else (36 + R() * 10)
-				var size: Vector3 = kind.box.size
-				var sc := hgt / size.y
-				var quarter := int(R() * 4)
-				var along := (size.z if quarter % 2 else size.x) * sc
-				var deep := (size.x if quarter % 2 else size.z) * sc
-				var mid := u + along / 2
-				var dist := row_start + deep / 2
-				var xz := _side_point(side, mid, dist)
-				_building(kind, sc, quarter * PI / 2 + (R() - 0.5) * 0.12, Vector3(xz.x, 0, xz.y), hgt, deep, row == 0)
-				u += along * 0.82  # slight overlap: never a gap
-	# corner towers close the four corners
-	for cx in [-1, 1]:
-		for cz in [-1, 1]:
-			var kind: Dictionary = tall[(cx + 1 + (cz + 1) / 2) % tall.size()]
-			var hgt := 70 + R() * 15
-			var sc: float = hgt / kind.box.size.y
-			var p: Vector3 = Vector3(cx, 0, cz) * (edge + D1 + 3 + max(kind.box.size.x, kind.box.size.z) * sc / 2)
-			_building(kind, sc, R() * TAU, p, hgt, max(kind.box.size.x, kind.box.size.z) * sc, true)
+		var path := "res://assets/buildings/lo/%s" % k
+		var mesh: Mesh = load(path + ".obj")
+		var mat := ShaderMaterial.new()
+		mat.shader = shader
+		mat.set_shader_parameter("facade", load(path + "_albedo.jpg"))
+		mat.set_shader_parameter("haze", map.horizon.lerp(map.sky_top, 0.38))
+		mat.set_shader_parameter("light", map.sun)
+		mat.set_shader_parameter("sun_dir", sun.global_basis.z)
+		mat.set_shader_parameter("energy", 0.26 if map.sky.stars > 0.5 else 1.0)
+		kinds.append([mesh, mat])
+	for side in 4:
+		var count := 4 if map.id == "dustbowl" else 6
+		var spacing := (half + depth) * 2.0 / count
+		for i in count:
+			var tower := (i + side) % 3 == 0
+			var kind: Array = kinds[(i / 3 + side) % 3 if tower else 3 + (i + side) % 2]
+			var h := (36.0 + R() * 35.0) if tower else (16.0 + R() * 14.0)
+			if map.id == "dustbowl":
+				h *= 0.65
+			var box: AABB = kind[0].get_aabb()
+			var sc := h / box.size.y
+			var angle := _side_rot(side) + (R() - 0.5) * 0.48
+			var along := (i + 0.5 - count * 0.5 + (R() - 0.5) * 0.45) * spacing
+			var dist := edge + depth + box.size.z * sc * 0.5 + (21.0 if tower else 0.0) + R() * 10
+			var xz := _side_point(side, along, dist)
+			var pivot := box.get_center()
+			pivot.y = box.position.y
+			var pos := Vector3(xz.x, -1.0, xz.y) - (pivot * sc).rotated(Vector3.UP, angle)
+			var mi := _mesh(kind[0], kind[1], pos, angle, false)
+			mi.scale = Vector3.ONE * sc
+			mi.lod_bias = 0.45
+			mi.add_to_group("skyline")
+			if not tower and i % 3 == 1:
+				stacks.append({"pos": Vector3(xz.x, h * 0.82, xz.y), "big": true})
 
 
 # ---------- containers and wrecks ----------
@@ -791,8 +839,8 @@ func _skyline(edge: float, D1: float) -> void:
 const CONT_L := 7.8
 const CONT_W := 3.1
 const CONT_H := 3.3
-const CONT_COLORS := [Color("b13a2c"), Color("2f5f9e"), Color("3f7f4a"), Color("d9782a"), Color("d8b23a"), Color("2f8a8c"),
-	Color("d6d3c8"), Color("7a2a32"), Color("4a4f8a"), Color("c45a2a")]
+const CONT_COLORS := [Color("873e28"), Color("374852"), Color("424d43"), Color("a05529"), Color("947037"),
+	Color("6c706b"), Color("633629"), Color("29353c")]
 const WRECK_IDS := ["ghost", "venom", "toxic", "megalodon", "siren", "rex", "colossus", "wraith", "titan", "reaper"]
 
 static var _cont_mesh: ArrayMesh
@@ -853,7 +901,7 @@ func _put_container(pos: Vector3, ry: float, col := Color(-1, 0, 0)) -> void:
 ## Two rows of container stacks along the wall, one to four high, a little skewed; now and then one turned
 ## across the stack or perched crooked on top.
 func _container_stacks(side: int, u0: float, seg: float, edge: float) -> void:
-	var ry := _side_rot(side) + PI / 2
+	var ry := _side_rot(side)
 	var n: int = max(1, int(seg / (CONT_L + 0.5)))
 	for row in 2:
 		for i in n:
@@ -887,7 +935,7 @@ var wreck_spots: Array = []   # pile centres (for tests and screenshots)
 func _wreck_pile(side: int, u0: float, seg: float, edge: float) -> void:
 	var c := _side_point(side, u0 + seg / 2, edge + 6.0)
 	wreck_spots.append(Vector3(c.x, 0, c.y))
-	var layers := [[5 + int(R() * 3), 0.0, 0.15], [3 + int(R() * 2), 1.5, 0.45], [1 + int(R() * 2), 2.9, 0.7]]
+	var layers := [[4, 0.0, 0.15], [2, 1.5, 0.45], [1, 2.9, 0.7]]
 	for L in layers:
 		for i in L[0]:
 			var along := u0 + R() * seg
@@ -940,59 +988,6 @@ func _flush_district(shadows := false) -> void:
 	_wreck_xf.clear()
 
 
-func _building(kind: Dictionary, sc: float, ry: float, pos: Vector3, hgt: float, deep: float, front_row: bool) -> void:
-	var node: Node3D = kind.scene.instantiate()
-	var box: AABB = kind.box
-	var c := (box.get_center() * Vector3(1, 0, 1)) * sc
-	node.scale = Vector3.ONE * sc
-	node.rotation.y = ry
-	node.position = pos - c.rotated(Vector3.UP, ry) + Vector3(0, -box.position.y * sc - 1.2, 0)  # sunk a little
-	for mi in node.find_children("*", "GeometryInstance3D", true, false):
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		if mi is MeshInstance3D and kind.has("lo"):
-			# the back row and the low tier: light version only. The front row on medium: the detailed version within
-			# BUILDING_NEAR, the light one beyond; on high: the detailed one at any distance, and the original model
-			# for the few right up close.
-			var orig := MeshInstance3D.new()
-			orig.mesh = mi.mesh
-			orig.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			mi.mesh = kind.lo[0]
-			mi.material_override = kind.lo[1]
-			if front_row and Quality.tier_id != "low":
-				var near := MeshInstance3D.new()
-				near.mesh = kind.mid[0]
-				near.material_override = kind.mid[1]
-				near.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-				if Quality.tier_id == "medium":   # on high the front row keeps the detailed version at any distance
-					near.visibility_range_end = BUILDING_NEAR
-					mi.visibility_range_begin = BUILDING_NEAR
-				else:
-					mi.visible = false
-				mi.add_sibling(near)
-				near.transform = mi.transform
-				if Quality.tier_id == "high":
-					near.visibility_range_begin = BUILDING_CLOSE
-					orig.visibility_range_end = BUILDING_CLOSE
-					mi.add_sibling(orig)
-					orig.transform = mi.transform
-					orig = null
-			if orig:
-				orig.free()
-	add_child(node)
-	if front_row:
-		_occluder(Vector2(pos.x, pos.z), ry, Vector3(box.size.x, box.size.y, box.size.z) * sc * 0.6, hgt * 0.3)
-	# smoke off the broken top, fires in the floors facing the arena
-	var fx_k: float = Quality.tier.fx
-	if R() < 0.55 * fx_k + 0.2:
-		stacks.append({"pos": Vector3(pos.x + (R() - 0.5) * deep * 0.3, hgt * 0.95, pos.z + (R() - 0.5) * deep * 0.3), "big": true})
-	var toward := atan2(-pos.x, -pos.z)
-	for k in (2 if kind.tall else 1):
-		if R() < 0.6 * fx_k:
-			var fy := hgt * (0.3 + R() * 0.45 if kind.tall else 0.35 + R() * 0.3)
-			var sw := (R() - 0.5) * 0.6
-			blazes.append(Vector3(pos.x + sin(toward + sw) * deep * 0.45, fy, pos.z + cos(toward + sw) * deep * 0.45))
-
-
 func _occluder(xz: Vector2, ry: float, size: Vector3, y := 0.0) -> void:
 	var oc := OccluderInstance3D.new()
 	var box := BoxOccluder3D.new()
@@ -1001,26 +996,6 @@ func _occluder(xz: Vector2, ry: float, size: Vector3, y := 0.0) -> void:
 	oc.position = Vector3(xz.x, y + size.y / 2, xz.y)
 	oc.rotation.y = ry
 	add_child(oc)
-
-
-func _aabb(n: Node) -> AABB:
-	var out := AABB()
-	var first := true
-	for mi in n.find_children("*", "MeshInstance3D", true, false):
-		var m: MeshInstance3D = mi
-		var bb: AABB = (m.transform * m.mesh.get_aabb()) if m.get_parent() == n else _global_aabb(m, n)
-		out = bb if first else out.merge(bb)
-		first = false
-	return out
-
-
-func _global_aabb(m: MeshInstance3D, root: Node) -> AABB:
-	var t := Transform3D()
-	var cur: Node = m
-	while cur != root and cur is Node3D:
-		t = (cur as Node3D).transform * t
-		cur = cur.get_parent()
-	return t * m.mesh.get_aabb()
 
 
 func _side_point(side: int, along: float, dist: float) -> Vector2:

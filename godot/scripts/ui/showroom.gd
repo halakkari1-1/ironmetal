@@ -138,6 +138,12 @@ func set_backdrop(id: String) -> void:
 	_layout()
 
 
+func _exit_tree() -> void:
+	# During a match this node is detached, so the tree won't free it on exit.
+	if is_instance_valid(_env) and not _env.get_parent():
+		_env.free()
+
+
 func activate(on: bool) -> void:
 	visible = on
 	_layer.visible = on

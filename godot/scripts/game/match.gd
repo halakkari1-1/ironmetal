@@ -1,7 +1,7 @@
 class_name Match
 extends Node3D
 ## A single match: cars, driving, weapons, specials, AI, pickups, airdrops, map events, and win/lose.
-## Modes: "deathmatch" (last car running, or most kills when time runs out), "team" (two teams, no friendly fire)
+## Modes: "last_car" (one life, shrinking arena), "deathmatch" (three lives), "team" (two teams, no friendly fire)
 ## and "survival" (endless waves).
 ## Multiplayer (net_role "host" / "client"): the host runs everything that decides the game (damage, deaths,
 ## pickups, AI, events) and announces each decision as an event; clients replay those events through the same
@@ -11,6 +11,10 @@ signal finished(result: Dictionary)
 
 const LIVES := 3
 const TIME_LIMIT := 300.0
+const CLOSING_START := 10.0
+const CLOSING_END := 100.0
+var safe_radius := 0.0
+var drifting := false
 const STREAKS := {2: ["DOUBLE WRECK", 40], 3: ["TRIPLE WRECK", 80], 4: ["RAMPAGE", 150], 5: ["UNSTOPPABLE", 220]}
 const BULLET_SPEED := 120.0
 const MAX_BULLETS := 160
@@ -111,9 +115,13 @@ func start(opts: Dictionary) -> void:
 		diff.enemies = 0
 	cam_mode = Save.state.get("camera", "near")
 	arena = Arena.new()
+	# Network games share the original collision surface. Local effects can arrive late.
+	arena.physical_soil = not opts.has("role")
 	add_child(arena)
 	arena.build(map)
+	safe_radius = arena.half * sqrt(2.0)
 	fx = FX.new()
+	fx.arena = arena
 	add_child(fx)
 	fx.setup()
 	camera = Camera3D.new()
@@ -140,11 +148,6 @@ func start(opts: Dictionary) -> void:
 		e.global_position = st.pos
 		e.emitting = true
 		_stack_fx.append(e)
-	for b in arena.blazes:
-		var e := fx.flame_emitter(3.2, 7)
-		e.global_position = b
-		e.emitting = true
-		_stack_fx.append(e)
 	for b in arena.ground_fires:   # small fires along the walls, with a thin smoke
 		var e := fx.flame_emitter(1.0, 4)
 		e.global_position = b + Vector3(0, 0.3, 0)
@@ -165,7 +168,7 @@ func start(opts: Dictionary) -> void:
 	else:
 		spawns.shuffle()
 		player = _add_car(opts.car, opts.upgrades, spawns[0], true)
-	if mode == "deathmatch" and net_role == "":
+	if mode in ["deathmatch", "last_car"] and net_role == "":
 		var pool := Data.CARS.filter(func(c): return c.price <= diff.max_price and c.id != opts.car.id and not c.get("premium", false))
 		pool.shuffle()
 		for i in diff.enemies:
@@ -254,7 +257,7 @@ func _add_car(d: Dictionary, upgrades: Dictionary, spawn: Dictionary, is_player:
 	c.x = spawn.x
 	c.z = spawn.z
 	c.heading = spawn.heading
-	c.lives = 1 if (mode == "survival" and not human) else LIVES
+	c.lives = 1 if mode == "last_car" or (mode == "survival" and not human) else LIVES
 	c.dmg_mul = 1.0 if human else diff.dmg
 	if not human:
 		c.ai = {"target": null, "retarget": 0.0, "stuck": 0.0, "reverse_t": 0.0, "rocket_t": randf_range(2, 4),
@@ -358,7 +361,7 @@ func _make_strike() -> Dictionary:
 ## A copy of a prop model scaled so its longest side is `size`, centred on its pivot (or standing on it).
 func prop_model(id: String, size: float, stand := false) -> Node3D:
 	var inst: Node3D = _prop_scenes[id].instantiate()
-	var box := Car.new()._aabb(inst)
+	var box := Car._aabb(inst)
 	var k: float = size / max(box.size.x, box.size.y, box.size.z)
 	inst.scale = Vector3.ONE * k
 	var c := box.get_center()
@@ -376,6 +379,8 @@ func _build_pickups() -> void:
 		g.position = Vector3(s.x, 1.4 + arena.height_at(s.x, s.z), s.z)
 		var ring := MeshInstance3D.new()
 		var t := TorusMesh.new()
+		t.rings = 32
+		t.ring_segments = 6
 		t.inner_radius = 1.52
 		t.outer_radius = 1.68
 		ring.mesh = t
@@ -387,7 +392,7 @@ func _build_pickups() -> void:
 		ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		g.add_child(ring)
 		add_child(g)
-		pickups.append({"x": s.x, "z": s.z, "type": s.type, "node": g, "respawn": 0.0})
+		pickups.append({"x": s.x, "z": s.z, "type": s.type, "node": g, "base_y": g.position.y, "respawn": 0.0})
 
 
 func _nudge_clear(s: Dictionary, pad: float) -> Dictionary:
@@ -525,6 +530,8 @@ func _process(dt_real: float) -> void:
 			if mode == "survival" and auth():
 				_next_wave()
 	var active := state == "fight" or state == "ending"
+	if player.ai.is_empty():
+		hud.apply_input()
 	for c in cars:
 		if not c.alive:
 			_update_wreck(c, dt)
@@ -553,6 +560,8 @@ func _process(dt_real: float) -> void:
 		if c.crown:
 			c.crown.rotation.y += dt * 2
 	_collide_cars()
+	if active:
+		arena.soil.tick(cars, player, dt)
 	_flush_damage_numbers(dt)
 	if net_role == "client":
 		_reconcile(dt)
@@ -571,11 +580,17 @@ func _process(dt_real: float) -> void:
 	_update_strikes(dt)
 	if state == "fight":
 		_update_drops(dt)
-		_update_events(dt)
+		if mode == "last_car":
+			_update_ring(dt)
+		else:
+			_update_events(dt)
 		if mode == "survival" and auth():
 			_update_waves(dt)
 	_update_camera(dt)
-	Sfx.engine_set(player.throttle if player.alive else 0.0, player.speed / player.stats.max_speed, dt)
+	if player.alive:
+		Sfx.engine_set(player.throttle, player.speed / player.stats.max_speed, dt,
+			0.6 if player.skid_t > 0 else player.slip, player.air, player.boost_t > 0.0)
+		Sfx.traffic(player, cars, dt)
 	if state == "fight" and auth():
 		_check_end()
 	if net_role != "":
@@ -585,6 +600,22 @@ func _process(dt_real: float) -> void:
 		if end_t <= 0:
 			_finish()
 	hud.update_hud(self, dt)
+
+
+## Solo elimination. The edge starts outside the corners, moves into view and finally
+## closes completely, so hiding or circling forever can't win on a timer.
+func _update_ring(dt: float) -> void:
+	var elapsed := time - fight_start
+	if elapsed < CLOSING_START:
+		return
+	if elapsed - dt < CLOSING_START:
+		hud.announce(I18n.t("RING CLOSING"), I18n.t("Stay inside the ring"), "gold")
+	var k := clampf((elapsed - CLOSING_START) / (CLOSING_END - CLOSING_START), 0.0, 1.0)
+	safe_radius = arena.half * sqrt(2.0) * pow(1.0 - k, 2.0)
+	arena.floor_mat.set_shader_parameter("safe_radius", safe_radius)
+	for c in cars:
+		if c.alive and (k >= 1.0 or Vector2(c.x, c.z).length_squared() > safe_radius * safe_radius):
+			damage(c, (8.0 + 22.0 * k * k) * dt, null, true, "ring")
 
 
 # ---------- survival waves ----------
@@ -690,23 +721,34 @@ func _drive(c: Car, dt: float) -> void:
 	elif c.throttle < -0.05:
 		c.speed += acc * c.throttle * dt * (1.8 if c.speed > 0 else 0.7)
 	else:
-		c.speed -= c.speed * min(1.0, 2.2 * dt)  # let go of the stick: the car settles quickly
-	c.speed = clamp(c.speed, -s.max_speed * 0.45, max_s)
-	if not ram and not dash and c.speed > s.max_speed * (1.75 if nitro else 1.0) * slow * boost:
-		c.speed -= (c.speed - s.max_speed * slow) * 2 * dt
+		c.speed *= exp(-(1.4 if c.human else 2.2) * dt)
+	# Carry momentum out of turbo instead of instantly losing all the extra speed.
+	if c.speed > max_s:
+		c.speed = move_toward(c.speed, max_s, (acc * 2.0 + (c.speed - max_s) * 3.0) * dt)
+	c.speed = maxf(c.speed, -s.max_speed * 0.45)
 	# steering eases in and out instead of snapping, which keeps the car stable on a touch stick
-	c.steer_s += (c.steer - c.steer_s) * min(1.0, dt * (20.0 if c.human else 12.0))
+	c.steer_s = lerpf(c.steer_s, c.steer, 1.0 - exp(-dt * (26.0 if c.human else 13.0)))
 	var turn_scale: float = clamp(c.speed / 4.0, -1.0, 1.0) * (1.0 - 0.3 * clamp(abs(c.speed) / max_s, 0.0, 1.0))
-	c.heading = wrapf(c.heading + c.steer_s * s.turn * 1.15 * turn_scale * dt + (c.skid_spin * min(1.0, c.skid_t) * dt if c.skid_t > 0 else 0.0), -PI, PI)
-	var f := c.forward()
+	var slide := c.is_player and drifting and state == "fight" and not c.air and c.speed > 5.0 and not ram and not dash and c.skid_t <= 0
+	var yaw: float = c.steer_s * s.turn * 1.15 * turn_scale * dt
+	if slide:
+		yaw *= 1.48
+		c.speed = move_toward(c.speed, 0.0, 7.0 * dt)
+		c.slip = clampf(c.slip + yaw, -0.84, 0.84)
+		# Recover turbo faster through a committed turn, never just by holding the button.
+		if absf(c.slip) > 0.32 and c.speed > 9.0 and c.boost_t <= 0:
+			c.boost_cd = maxf(0.0, c.boost_cd - 2.0 * dt)
+	c.slip *= exp(-dt * (2.5 if slide else 9.0))
+	c.heading = wrapf(c.heading + yaw + (c.skid_spin * min(1.0, c.skid_t) * dt if c.skid_t > 0 else 0.0), -PI, PI)
+	var f := Vector3(sin(c.heading - c.slip), 0, cos(c.heading - c.slip))
+	var px := c.x
+	var pz := c.z
 	c.x += (f.x * c.speed + c.kx) * dt
 	c.z += (f.z * c.speed + c.kz) * dt
 	var kd := exp(-4 * dt)
 	c.kx *= kd
 	c.kz *= kd
-	var px := c.x - (f.x * c.speed + c.kx) * dt
-	var pz := c.z - (f.z * c.speed + c.kz) * dt
-	_collide_world(c)
+	_collide_world(c, dt)
 	_vertical(c, dt, px, pz, true)
 
 
@@ -753,19 +795,19 @@ func _vertical(c: Car, dt: float, px: float, pz: float, can_block: bool) -> void
 	var f := c.forward()
 	if c.air:
 		want.x = -atan(c.vy / max(abs(c.speed), 6.0)) * 0.6
-	elif g > 0.01 or c.tilt.length() > 0.001:
+	elif absf(g) > 0.01 or c.tilt.length() > 0.001:
 		var r := Vector3(f.z, 0, -f.x)
 		var dh_f := (arena.height_at(c.x + f.x * 1.6, c.z + f.z * 1.6) - arena.height_at(c.x - f.x * 1.6, c.z - f.z * 1.6)) / 3.2
 		var dh_r := (arena.height_at(c.x + r.x * 1.0, c.z + r.z * 1.0) - arena.height_at(c.x - r.x * 1.0, c.z - r.z * 1.0)) / 2.0
 		want = Vector2(-atan(dh_f), atan(dh_r))
 	c.tilt = c.tilt.lerp(want, min(1.0, dt * (4.0 if c.air else 12.0)))
-	c.position = Vector3(c.x, c.y, c.z)
+	c.position = Vector3(c.x, c.y - (0.0 if c.air else c.rut_depth), c.z)
 	c.rotation = Vector3(c.tilt.x, c.heading, c.tilt.y)   # the body's own lean and pitch come from its suspension (Car.animate)
 
 
 ## The body is three circles along its length; on contact only the motion into the obstacle is lost,
 ## so the car slides along walls instead of sticking.
-func _collide_world(c: Car) -> void:
+func _collide_world(c: Car, dt := 0.0) -> void:
 	var f := c.forward()
 	var r := c.rad
 	var L := c.half_len
@@ -786,12 +828,12 @@ func _collide_world(c: Car) -> void:
 		elif cz < -lim + r:
 			c.z += -lim + r - cz; nz += 1; any = true
 	if c.y <= 2.6:
-		for o in arena.obstacles:
+		for o in arena.cover_near(c.x, c.z):
 			if o.get("dead", false) or c.y > float(o.h) * 0.85:
 				continue
 			if o.get("ramp", false) and c.y > 0.25:   # a ramp's back stops cars behind it, not the ones driving up it
 				continue
-			var bound: float = o.get("r", Vector2(o.get("hw", 0), o.get("hd", 0)).length()) + r + L
+			var bound: float = o.bound + r + L
 			if abs(c.x - o.x) > bound or abs(c.z - o.z) > bound:
 				continue
 			for off in [L, 0.0, -L]:
@@ -814,7 +856,11 @@ func _collide_world(c: Car) -> void:
 	var into: float = -(f.x * nx + f.z * nz) * sign(c.speed if c.speed != 0 else 1.0)
 	var impact: float = abs(c.speed) * max(0.0, into)
 	if into > 0:
+		c.slip = 0.0
 		c.speed *= 1 - 0.85 * into
+		# Let a driver turn away when the front bumper is pressed against cover.
+		if c.human and not c.air and absf(c.speed) < 2.0 and absf(c.throttle) > 0.2:
+			c.heading = wrapf(c.heading + c.steer_s * signf(c.throttle) * 1.8 * dt, -PI, PI)
 	var kn := c.kx * nx + c.kz * nz
 	if kn < 0:
 		c.kx -= kn * nx * 1.4
@@ -913,6 +959,14 @@ func _collide_cars() -> void:
 			b.x += nx * push * (ma / tot)
 			b.z += nz * push * (ma / tot)
 			var rel: float = abs(a.speed) + abs(b.speed)
+			if mode == "last_car":
+				# Only velocity along the contact normal counts. Grazing a car at the
+				# same speed shouldn't glue the two together or drain both health bars.
+				var va := Vector2.from_angle(a.heading - a.slip) * a.speed
+				var vb := Vector2.from_angle(b.heading - b.slip) * b.speed
+				rel = (va - vb).dot(Vector2(nz, nx))
+				if rel <= 0:
+					continue
 			for pair in [[a, b, 1.0], [b, a, -1.0]]:
 				var p: Car = pair[0]
 				var q: Car = pair[1]
@@ -936,8 +990,9 @@ func _collide_cars() -> void:
 				if a.is_player or b.is_player:
 					Sfx.play("crunch")
 					shake = max(shake, 0.35)
-			a.speed *= 0.7
-			b.speed *= 0.7
+			var retain := 1.0 - 0.3 * smoothstep(0.0, 18.0, rel) if mode == "last_car" else 0.7
+			a.speed *= retain
+			b.speed *= retain
 
 
 # ---------- weapons ----------
@@ -982,7 +1037,7 @@ func _weapons(c: Car, dt: float) -> void:
 		c.model.rotation.y = PI / 2 + ((1 - c.spin_t / 0.55) * TAU if c.spin_t > 0 else 0.0)  # Rex's tail whip spin
 	if c.firing and c.gun_cd <= 0 and state == "fight" and c.jam_t <= 0:
 		_fire_gun(c)
-		c.gun_cd = 0.09
+		c.gun_cd = 0.16 if mode == "last_car" else 0.09
 
 
 ## Who a car shoots at: aim assist for people, the AI's chosen target for bots.
@@ -1002,11 +1057,25 @@ func _update_lock(c: Car) -> void:
 		var dx := l.x - c.x
 		var dz := l.z - c.z
 		var ang: float = abs(wrapf(atan2(dx, dz) - c.heading, -PI, PI))
-		if not l.alive or l.hide_t > 0 or not foes(c, l) or Vector2(dx, dz).length() > LOCK_RANGE * 1.1 or ang > LOCK_KEEP:
+		if not l.alive or l.hide_t > 0 or not foes(c, l) or Vector2(dx, dz).length() > LOCK_RANGE * 1.1 or ang > LOCK_KEEP or not _clear_shot(c, l):
 			l = null
 	if l == null:
 		l = aim_at(c, LOCK_RANGE, LOCK_CONE)
 	c.lock = l if c.alive else null
+
+
+## Sample through the same indexed cover as bullets. Don't keep firing into a wall
+## when the driver has used a container to break a lock.
+func _clear_shot(c: Car, target: Car) -> bool:
+	var start := Vector2(c.x, c.z)
+	var delta := Vector2(target.x, target.z) - start
+	var steps := ceili(delta.length() / 1.25)
+	var h := c.y + c.muzzles[0].y
+	for i in range(1, steps):
+		var point := start + delta * (float(i) / steps)
+		if not hit_obstacle(point.x, h, point.y).is_empty():
+			return false
+	return true
 
 
 func aim_at(c: Car, rng: float, cone: float) -> Car:
@@ -1024,7 +1093,7 @@ func aim_at(c: Car, rng: float, cone: float) -> Car:
 		if ang > cone:
 			continue
 		var score := d * (1 + ang * 2)
-		if score < best_score:
+		if score < best_score and _clear_shot(c, o):
 			best_score = score
 			best = o
 	return best
@@ -1066,7 +1135,7 @@ func fire_rocket(c: Car, opts := {}) -> void:
 				Sfx.play("denied")
 			return
 		c.rockets -= 1
-		c.rocket_cd = 0.55
+		c.rocket_cd = 1.1 if mode == "last_car" else 0.55
 	var m := c.world_point(c.rocket_muzzle)
 	var dir: float = c.heading + opts.get("offset", 0.0)
 	if not opts.has("offset"):
@@ -1081,6 +1150,8 @@ func fire_rocket(c: Car, opts := {}) -> void:
 	var big := kind == "nuke" or kind == "shell"
 	var speed: float = opts.get("speed", 34.0 if big else 52.0)
 	var dmg: float = opts.get("dmg", c.stats.rocket_dmg * c.dmg_mul * opts.get("dmg_mul", 1.0))
+	if mode == "last_car" and kind == "rocket":
+		dmg *= 0.75
 	var radius: float = opts.get("radius", c.stats.rocket_radius)
 	var homing: Car = opts.get("homing", null)
 	var y: float = max(1.2, m.y)
@@ -1324,7 +1395,7 @@ func _ensure_trail(c: Car, kind: String) -> void:
 # ---------- projectiles ----------
 
 func hit_obstacle(px: float, py: float, pz: float) -> Dictionary:
-	for o in arena.obstacles:
+	for o in arena.cover_near(px, pz):
 		if o.get("dead", false) or py > o.h + 0.3:
 			continue
 		if inside_obstacle(o, px, pz):
@@ -1552,7 +1623,7 @@ func _update_pickups(dt: float) -> void:
 			p.node.visible = p.respawn <= 0
 			continue
 		p.node.rotation.y += dt * 1.6
-		p.node.position.y = 1.4 + arena.height_at(p.x, p.z) + sin(time * 3 + p.x) * 0.25
+		p.node.position.y = p.base_y + sin(time * 3 + p.x) * 0.25
 		if not auth():
 			continue
 		for c in cars:
@@ -1820,6 +1891,8 @@ func _flush_damage_numbers(dt: float) -> void:
 
 
 func _kill(c: Car) -> void:
+	if c == player:
+		Sfx.engine_stop()
 	_ev("kill", [c.nid, _nid_of(c.last_attacker), c.last_cause])
 	c.alive = false
 	c.hp = 0
@@ -1930,6 +2003,8 @@ func _update_wreck(c: Car, dt: float) -> void:
 ## Brings a wrecked car back at the spawn point farthest from its enemies, briefly invulnerable.
 ## The old wreck stays behind, smoulders and sinks away.
 func _respawn(c: Car, at := {}) -> void:
+	if c == player:
+		Sfx.engine_start(c.data.id)
 	var best: Dictionary = at
 	if best.is_empty():
 		var foes_ := cars.filter(func(o): return foes(o, c) and o.alive)
@@ -1974,7 +2049,9 @@ func _respawn(c: Car, at := {}) -> void:
 	c.slow_t = 0; c.jam_t = 0; c.skid_t = 0; c.hide_t = 0; c.spin_t = 0
 	c.rammed.clear()
 	c.air = false
+	c.slip = 0.0
 	c.tilt = Vector2.ZERO
+	c.rut_depth = 0.0
 	c.y = arena.height_at(c.x, c.z)
 	c.position = Vector3(c.x, c.y, c.z)
 	c.basis = Basis(Vector3.UP, c.heading)
@@ -2095,6 +2172,11 @@ func _think(c: Car, dt: float) -> void:
 		if Vector2(s.x - c.x, s.z - c.z).length() < s.r + 3:
 			want = atan2(c.x - s.x, c.z - s.z)
 			break
+	if mode == "last_car":
+		if Vector2(c.x, c.z).length() > safe_radius - 7.0:
+			want = atan2(-c.x, -c.z)
+		elif dist > 17 and dist < 36 and c.hp < c.max_hp * 0.7:
+			want += ai.strafe * 0.38
 	var probe := func(ang: float, d: float) -> bool:
 		var px := c.x + sin(ang) * d
 		var pz := c.z + cos(ang) * d
@@ -2195,21 +2277,27 @@ func _update_camera(dt: float, snap := false) -> void:
 	var mode_ := cam_mode
 	if mode_ == "hood" and not p.alive:
 		mode_ = "near"
-	var speed_pull: float = clamp(abs(p.speed) / 40.0, 0.0, 1.0) * (2.5 if mode_ == "far" else 1.5)
+	var speed_ratio := clampf(absf(p.speed) / p.stats.max_speed, 0.0, 1.0)
+	var speed_pull := speed_ratio * (1.0 if mode_ == "far" else 0.65)
+	var lift := p.y if p.alive else 0.0
 	var want: Vector3
 	var look: Vector3
 	var k: float
 	if mode_ == "hood":
-		var h := p.dims.y * 0.95 + 0.3
+		var h := lift + p.dims.y * 0.95 + 0.3
 		want = Vector3(p.x + f.x * p.dims.z * 0.02, h, p.z + f.z * p.dims.z * 0.02)
 		look = Vector3(p.x + f.x * 30, h - 2.6, p.z + f.z * 30)
 		k = 1.0 if snap else 1 - exp(-dt * 30)
 	else:
-		var back := (13.0 if mode_ == "far" else 6.2) * size
-		var up := (7.5 if mode_ == "far" else 3.5) * sqrt(size)
-		want = Vector3(p.x - f.x * (back + speed_pull), up + speed_pull * 0.3, p.z - f.z * (back + speed_pull))
-		look = Vector3(p.x + f.x * (6 if mode_ == "far" else 8), 1.5 if mode_ == "far" else 1.8, p.z + f.z * (6 if mode_ == "far" else 8))
-		k = 1.0 if snap else 1 - exp(-dt * (4.5 if mode_ == "far" else 6.0))
+		var back := (13.0 if mode_ == "far" else 7.4) * size
+		var up := (7.5 if mode_ == "far" else 3.9) * sqrt(size)
+		var lead := 6.0 if mode_ == "far" else 7.0
+		want = Vector3(p.x - f.x * (back + speed_pull), up + lift + speed_pull * 0.3, p.z - f.z * (back + speed_pull))
+		look = Vector3(p.x + f.x * lead, lift * 0.72 + 1.5, p.z + f.z * lead)
+		# Turn the view into the corner without forcing the free-look angle.
+		if not _look_held:
+			look += Vector3(f.z, 0, -f.x) * p.steer_s * speed_ratio * 1.5
+		k = 1.0 if snap else 1 - exp(-dt * (7.5 if mode_ == "far" else 10.0))
 		# never behind the arena walls or inside tall cover: pull in and lift
 		var lim := arena.half + 1.2
 		var dx := want.x - p.x
@@ -2221,29 +2309,29 @@ func _update_camera(dt: float, snap := false) -> void:
 			t = min(t, (sign(dz) * lim - p.z) / dz)
 		for i in range(1, 11):
 			var u := float(i) / 10.0 * t
-			var hh := 1.5 + (want.y - 1.5) * u
+			var hh := lerpf(lift + 1.5, want.y, u)
 			var o := hit_obstacle(p.x + dx * u, hh, p.z + dz * u)
 			if not o.is_empty() and o.h > 2.5:
 				t = max(0.25, u - 0.12)
 				break
 		if t < 1:
 			t = max(0.25, t)
-			want = Vector3(p.x + dx * t, want.y * (0.35 + 0.65 * t) + (1 - t) * 2.5, p.z + dz * t)
+			want = Vector3(p.x + dx * t, want.y + (1 - t) * 2.2, p.z + dz * t)
 			look = look - f * (1 - t) * 3
 	if _cam_mode_t > 0:
 		_cam_mode_t -= dt
 		k = max(k, 0.25)
 	_cam_pos = _cam_pos.lerp(want, k)
-	_cam_look = _cam_look.lerp(look, max(k, 1 - exp(-dt * 20)) if (snap or mode_ == "hood") else 1 - exp(-dt * 7))
+	_cam_look = _cam_look.lerp(look, maxf(k, 1.0 - exp(-dt * 12)))
 	var pos := _cam_pos
 	if shake > 0:
-		var s := shake * shake * 1.2
+		var s := shake * shake * 0.5
 		pos += Vector3(randf_range(-s, s), randf_range(-s, s), randf_range(-s, s))
 		shake = max(0.0, shake - dt * 1.8)
 	camera.global_position = pos
 	if pos.distance_to(_cam_look) > 0.01:
 		camera.look_at(_cam_look, Vector3.UP)
-	var fov := base_fov() + (8.0 if p.special_on == "ram" else 0.0)
+	var fov := base_fov() + speed_ratio * 2.0 + (6.0 if p.boost_t > 0 or p.special_on == "ram" else 0.0)
 	camera.fov += (fov - camera.fov) * min(1.0, dt * 5)
 
 
@@ -2259,7 +2347,7 @@ func _check_end() -> void:
 		state = "ending"
 		_victory(I18n.t("WAVE") + " %d" % wave if mode == "survival" else I18n.t("DEFEAT"), false, p if mode == "survival" else _best(cars.filter(func(c): return c != p)))
 		return
-	if mode != "deathmatch":
+	if mode != "deathmatch" and mode != "last_car":
 		return
 	var left := cars.filter(func(c): return _in_play(c))
 	if left.size() == 1 and left[0] == p:
@@ -2267,7 +2355,7 @@ func _check_end() -> void:
 		state = "ending"
 		_victory(I18n.t("VICTORY"), true, p)
 		return
-	if time - fight_start >= TIME_LIMIT:  # time up: most kills wins (a tie goes to the player)
+	if mode == "deathmatch" and time - fight_start >= TIME_LIMIT:  # time up: most kills wins (a tie goes to the player)
 		var top := 0
 		for c in cars:
 			top = max(top, c.kills)

@@ -10,10 +10,12 @@ var hud: HUD
 var pause_layer: CanvasLayer
 var _last_cfg := {}
 var _garage_pick := ""
-var _setup := {"mode": "deathmatch", "map": 0, "diff": 0}
+var _setup := {"mode": "last_car", "map": 0, "diff": 0}
 var _mp_status := ""
 var _intro: Intro
 var _mp_ip := ""
+const Meter := preload("res://scripts/ui/benchmark.gd")
+var meter: Meter
 
 
 func _ready() -> void:
@@ -66,6 +68,9 @@ func _ready() -> void:
 
 
 func _notification(what: int) -> void:
+	if meter and what in [NOTIFICATION_WM_GO_BACK_REQUEST, NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_APPLICATION_PAUSED]:
+		meter.close()
+		return
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST or what == NOTIFICATION_WM_CLOSE_REQUEST:
 		if game and game.running:
 			_pause()
@@ -426,6 +431,15 @@ func _settings() -> void:
 		var sc := _scroll(p, 0, 0, 0, 0)
 		var v := UI.vbox(18)
 		v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var measure := UI.hbox(18)
+		var test := UI.button(_t("Benchmark"), _benchmark, true, 28)
+		test.custom_minimum_size = Vector2(260, 68)
+		measure.add_child(test)
+		var hint := UI.label(_t("Test three graphics levels in the arena and get a recommendation in about 20 seconds."), 22)
+		hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		measure.add_child(hint)
+		v.add_child(measure)
 		v.add_child(_seg(_t("Language"), [["en", "English"], ["ar", "العربية"]], Save.state.lang, func(x):
 			Save.state.lang = x
 			Save.write()
@@ -434,11 +448,15 @@ func _settings() -> void:
 			Save.state.sound = x
 			Save.write()
 			Sfx.apply_settings()))
-		v.add_child(_seg(_t("Music"), [[true, _t("On")], [false, _t("Off")]], Save.state.music, func(x):
-			Save.state.music = x
-			Save.write()
-			Sfx.apply_settings()))
+		var music_available := Sfx.has_music()
+		if music_available:
+			v.add_child(_seg(_t("Music"), [[true, _t("On")], [false, _t("Off")]], Save.state.music, func(x):
+				Save.state.music = x
+				Save.write()
+				Sfx.apply_settings()))
 		for vk in [["master", "Volume"], ["music", "Music volume"], ["sfx", "Effects volume"]]:
+			if vk[0] == "music" and not music_available:
+				continue
 			var h := UI.hbox(16)
 			var l := UI.label(_t(vk[1]), 26)
 			l.custom_minimum_size.x = 260
@@ -491,7 +509,7 @@ func _settings() -> void:
 		v.add_child(ctl)
 		var credits := UI.label(_t("Credits") + "\n" + _t("Game by") + " Hussain Al-Akari\n" \
 			+ _t("Environment art") + ": Post Apocalypse Kitbash · Oleg Ushenok (Fab)\n" \
-			+ _t("Music") + ": THE COST · Kill Dyll\n" \
+			+ (_t("Music") + ": THE COST · Kill Dyll\n" if music_available else "") \
 			+ _t("Visual effects") + ": CGHeven (CC0) · Unity Labs (CC0)\n" \
 			+ _t("Sound effects") + ": Freesound · CGEffex, EvanBoyerman, Iwiploppenisse, Zagge28, qubodup, kodack, tommccann, mikewest, zapsplat\n" \
 			+ _t("Engine sounds") + ": Engine Simulator · AngeTheGreat (MIT)\n" \
@@ -521,6 +539,21 @@ const DIFF_INFO := [
 ]
 
 
+func _benchmark() -> void:
+	if meter or game or Net.active():
+		return
+	Sfx.music_stop()
+	showroom.activate(false)
+	_show("benchmark", func(root: Control):
+		meter = Meter.new()
+		meter.closed.connect(func():
+			meter = null
+			showroom.activate(true)
+			Sfx.music("lobby")
+			_settings())
+		root.add_child(meter))
+
+
 func _setup_screen() -> void:
 	_show("setup", func(root: Control):
 		_top_bar(root, _t("Enter the arena"))
@@ -532,7 +565,9 @@ func _setup_screen() -> void:
 		col.offset_bottom = -16
 		# mode
 		var modes := UI.hbox(14)
-		for m in [["deathmatch", "Deathmatch", "Last car running wins"], ["survival", "Survival", "Endless waves hunt you"]]:
+		for m in [["last_car", "Last Car", "One life. Stay inside the shrinking ring."],
+				["deathmatch", "Deathmatch", "Three lives each. Most kills wears the crown. 5 minutes."],
+				["survival", "Survival", "Endless waves hunt you"]]:
 			modes.add_child(_card(_t(m[1]), _t(m[2]), _setup.mode == m[0], func():
 				_setup.mode = m[0]
 				_refresh()))
@@ -549,7 +584,7 @@ func _setup_screen() -> void:
 		# difficulty and fight
 		var bottom := UI.hbox(14)
 		bottom.size_flags_vertical = Control.SIZE_EXPAND_FILL
-		if _setup.mode == "deathmatch":
+		if _setup.mode != "survival":
 			for i in Data.DIFFICULTY.size():
 				var d: Dictionary = Data.DIFFICULTY[i]
 				var info: Dictionary = DIFF_INFO[i]
@@ -666,6 +701,7 @@ func _start_net_match(cfg: Dictionary) -> void:
 
 
 func _end_game(leave_room := true) -> void:
+	Quality.match_end()
 	if game and Net.active():
 		Net.match_over()
 		if leave_room and game.running:
@@ -686,6 +722,8 @@ func _end_game(leave_room := true) -> void:
 func _pause() -> void:
 	if pause_layer or game == null:
 		return
+	hud.release_controls()
+	hud.set_process_input(false)
 	if not Net.active():   # a shared match keeps running for everyone else
 		get_tree().paused = true
 		Sfx.engine_stop()
@@ -720,6 +758,8 @@ func _pause() -> void:
 func _resume() -> void:
 	var was_paused := get_tree().paused
 	get_tree().paused = false
+	if hud:
+		hud.set_process_input(true)
 	if pause_layer:
 		pause_layer.queue_free()
 		pause_layer = null
@@ -764,7 +804,8 @@ func _on_finished(r: Dictionary) -> void:
 		var title := UI.heading(_t("Wave {n}", {"n": r.stats.wave}) if surv else _t("Victory" if r.result == "win" else "Wrecked"), 60)
 		title.add_theme_color_override("font_color", Color("ffd25a") if good else UI.BAD)
 		outer.add_child(title)
-		outer.add_child(UI.label("%s · %s · %s" % [_t(cfg.map.name), _t("Survival" if surv else d.name), cfg.car.name], 22, UI.DIM))
+		var mode_label := _t("Last Car") + " · " + _t(d.name) if r.mode == "last_car" else _t("Survival" if surv else d.name)
+		outer.add_child(UI.label("%s · %s · %s" % [_t(cfg.map.name), mode_label, cfg.car.name], 22, UI.DIM))
 		var sc := ScrollContainer.new()
 		sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 		sc.scroll_deadzone = 12

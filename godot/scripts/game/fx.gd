@@ -10,6 +10,7 @@ extends Node3D
 ## when it plays, so nothing is created, compiled or loaded in the middle of a fight.
 
 const DIR := "res://assets/vfx/"
+var arena: Arena
 ## Explosion pools: kind -> size class -> how many are built. Every blast uses the nearest pre-built size.
 ## "rocket": a fireball in the air turning into a smoke ball (rocket hits, mines, red-zone shells).
 ## "car": a ground blast rising into a tall black plume (wrecked cars, fuel barrels, the mini nuke).
@@ -88,7 +89,7 @@ func _process(dt: float) -> void:
 		if _decal_t[i] > 0:
 			_decal_t[i] -= dt
 			if _decal_t[i] < 8:
-				_decals[i].modulate.a = max(0.0, _decal_t[i] / 8.0)
+				_decals[i].modulate.a = 0.36 * max(0.0, _decal_t[i] / 8.0)
 			if _decal_t[i] <= 0:
 				_decals[i].visible = false
 	for r in _rings:
@@ -240,8 +241,8 @@ func _fire_pool(name: String, pos: Vector3, basis := Basis()) -> GPUParticles3D:
 
 
 func _spark_spec(n: int) -> Dictionary:
-	return {"tex": "glow", "add": true, "amount": n, "life": 0.3, "size": [0.28, 0.06], "vel": [4.0, 9.0], "dir": Vector3.UP, "spread": 80.0,
-		"gravity": Vector3(0, -24, 0), "colors": [Color(1.6, 1.2, 0.6, 1), Color(1, 0.4, 0.1, 0)]}
+	return {"tex": "glow", "add": true, "amount": n, "life": 0.26, "size": [0.43, 0.05], "aspect": 0.17, "vel": [4.0, 9.0], "dir": Vector3.UP, "spread": 80.0,
+		"gravity": Vector3(0, -24, 0), "colors": [Color(2.0, 0.96, 0.26, 1), Color(1, 0.28, 0.05, 0)]}
 
 
 ## A flipbook card that plays a whole simulation once over its life: one particle, no drift.
@@ -264,7 +265,9 @@ func _make_blast(kind: String, s: float) -> Node3D:
 		{"tex": "glow", "add": true, "amount": 1, "life": 0.14, "size": [5 * k, 12 * k], "vel": [0.0, 0.0], "colors": [Color(2.2, 1.6, 1, 0.8), Color(1, 0.4, 0.1, 0)], "y": 1.6 * k},
 	]
 	if kind == "rocket":
-		parts.append(_sim_card("fb_rocket_hit", 15.0 * k, 1.6 * max(1.0, k * 0.8)))
+		var fire := _sim_card("fb_rocket_hit", 11.5 * k, 1.45 * max(1.0, k * 0.8))
+		fire.y = 1.86 * k
+		parts.append(fire)
 	else:
 		parts.append(_sim_card("fb_car_blast", 9.0 * k, 3.4))
 		if k >= 1.6:  # big blasts: two smaller simulations offset to the sides fill out the fireball
@@ -274,20 +277,18 @@ func _make_blast(kind: String, s: float) -> Node3D:
 				extra.y = 2.2 * k
 				parts.append(extra)
 	parts.append_array([
-		{"tex": "disc", "h": 16, "v": 4, "aspect": 2.0, "amount": 8, "life": 1.1, "size": [2.5 * k, 6.5 * k], "vel": [10.0 * k, 16.0 * k], "dir": Vector3(1, 0.05, 0), "spread": 180.0,
-			"damping": 3.0, "colors": [Color(0.62, 0.55, 0.47, 0.7), Color(0.6, 0.53, 0.45, 0)], "y": 0.6, "flat": true},
-		{"tex": "glow", "add": true, "amount": int(30 * k * fx_k) + 6, "life": 0.9, "size": [0.32, 0.08], "vel": [12.0 * k, 30.0 * k], "spread": 70.0,
-			"gravity": Vector3(0, -26, 0), "damping": 0.6, "colors": [Color(1.8, 1.3, 0.6, 1), Color(1, 0.3, 0.05, 0)], "y": 0.5},
+		{"tex": "puff", "aspect": 0.48, "amount": int(14 * fx_k), "life": 0.84, "size": [0.65 * k, 2.6 * k], "vel": [0.0, 0.0], "ring": 1.25 * k, "radial": 7.4 * k,
+			"upright": true, "damping": 5.0, "gravity": Vector3.UP * 1.7, "colors": [Color(0.62, 0.44, 0.24, 0.49), Color(0.6, 0.5, 0.39, 0)], "y": 0.57 * k},
+		{"tex": "glow", "add": true, "amount": int(24 * k * fx_k) + 6, "life": 0.75, "size": [0.69, 0.10], "aspect": 0.18, "vel": [9.0 * k, 22.0 * k], "spread": 72.0,
+			"gravity": Vector3(0, -26, 0), "damping": 0.6, "colors": [Color(2.6, 1.1, 0.25, 1), Color(1, 0.21, 0.015, 0)], "y": 0.5},
+		{"tex": "puff", "amount": int(8 * fx_k) + 2, "life": 1.25, "size": [0.38, 2.8], "vel": [4.0 * k, 9.0 * k], "spread": 58.0,
+			"gravity": Vector3(0, -12, 0), "damping": 2.5, "colors": [Color(0.22, 0.13, 0.07, 0.78), Color(0.52, 0.38, 0.26, 0)], "shape_r": 0.76 * k, "y": 0.64},
 	])
 	for spec in parts:
 		var e := _emitter(spec)
 		remove_child(e)
 		root.add_child(e)
 		e.position = Vector3(spec.get("x", 0.0), spec.get("y", 0.0), 0)
-		if spec.get("flat", false):
-			var pm: ParticleProcessMaterial = e.process_material
-			pm.spread = 180.0
-			pm.flatness = 1.0
 	if k >= 1.0:
 		var d := debris_emitter()
 		remove_child(d)
@@ -309,11 +310,15 @@ func explosion(pos: Vector3, size := 1.0, kind := "rocket") -> void:
 	var list: Array = _blasts[key]
 	var root: Node3D = list[_blast_i[key]]
 	_blast_i[key] = (_blast_i[key] + 1) % list.size()
-	root.global_position = Vector3(pos.x, 0.0, pos.z)
+	var base := arena.height_at(pos.x, pos.z) if arena else pos.y
+	if arena and size >= 0.55:
+		arena.soil.crater(Vector2(pos.x, pos.z), size)
+	pos.y = base
+	root.global_position = pos
 	for e in root.get_children():
 		(e as GPUParticles3D).restart()
-	light(Vector3(pos.x, 4, pos.z), 6.0 * size)
-	scorch(pos, 4.5 * size)
+	light(pos + Vector3.UP * 3.5, 6.0 * size)
+	scorch(pos, 3.1 * size)
 
 
 func spark(pos: Vector3, big := false) -> void:
@@ -321,7 +326,7 @@ func spark(pos: Vector3, big := false) -> void:
 
 
 func dust(pos: Vector3) -> void:
-	_fire_pool("dust", Vector3(pos.x, 0.4, pos.z))
+	_fire_pool("dust", Vector3(pos.x, 0.4 + (arena.height_at(pos.x, pos.z) if arena else 0.0), pos.z))
 
 
 func heal(pos: Vector3) -> void:
@@ -355,10 +360,10 @@ func scorch(pos: Vector3, r: float) -> void:
 	var d := _decals[_decal_i]
 	_decal_t[_decal_i] = 40.0
 	_decal_i = (_decal_i + 1) % _decals.size()
-	d.global_position = Vector3(pos.x, 0.0, pos.z)
+	d.global_position = pos - Vector3.UP * 0.28
 	d.rotation.y = randf() * TAU
 	d.size = Vector3(r * 2, 2.0, r * 2)
-	d.modulate.a = 1.0
+	d.modulate.a = 0.36
 	d.visible = true
 
 
@@ -453,8 +458,8 @@ func tower_smoke_emitter(big := true) -> GPUParticles3D:
 
 func dust_emitter() -> GPUParticles3D:
 	# thrown back and up from the tyre, then hanging in the air behind the car
-	return _emitter({"continuous": true, "tex": "puff", "amount": 9, "life": 1.1, "size": [0.9, 3.4], "vel": [1.2, 2.8], "spread": 35.0,
-		"dir": Vector3(0, 0.55, -1).normalized(), "colors": [Color(0.6, 0.52, 0.42, 0.3), Color(0.6, 0.52, 0.42, 0)], "damping": 1.6, "shape_r": 0.25})
+	return _emitter({"continuous": true, "tex": "puff", "amount": 9, "life": 0.85, "size": [0.36, 1.85], "vel": [1.4, 2.7], "spread": 26.0,
+		"dir": Vector3.UP, "colors": [Color(0.48, 0.36, 0.23, 0.24), Color(0.63, 0.47, 0.34, 0)], "damping": 1.45, "shape_r": 0.15})
 
 
 ## Rocket exhaust: a hot core and a fading smoke trail.
@@ -519,12 +524,13 @@ func debris_emitter() -> GPUParticles3D:
 	pm.collision_friction = 0.6
 	pm.collision_use_scale = true
 	p.process_material = pm
-	var mesh := BoxMesh.new()
-	mesh.size = Vector3(0.45, 0.18, 0.4)
+	var mesh := PrismMesh.new()
+	mesh.left_to_right = 0.29
+	mesh.size = Vector3(0.32, 0.23, 0.19)
 	var m := StandardMaterial3D.new()
 	m.albedo_color = Color(0.17, 0.155, 0.14)
-	m.metallic = 0.7
-	m.roughness = 0.5
+	m.metallic = 0.12
+	m.roughness = 0.88
 	mesh.material = m
 	p.draw_pass_1 = mesh
 	add_child(p)

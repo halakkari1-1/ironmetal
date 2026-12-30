@@ -7,19 +7,18 @@ extends Node
 ## - the first seconds of a match (loading hitches) are not counted;
 ## - it steps down when the game cannot hold 50 frames a second (or the 30 cap) for a few seconds;
 ## - it steps back up when the graphics chip has clear room to spare for a while.
-## A 90 or 120 frame cap never pushes the quality down by itself: dropping detail only to chase 120 would make
-## the game look worse on the very phones that run it best.
+## On high-refresh screens watch sustained GPU load as well as the measured frame rate.
 
 const TIERS := {
-	"high": {"height": 900, "msaa": Viewport.MSAA_2X, "shadow": 2048, "shadow_dist": 90.0, "splits": 2, "glow": true, "fx": 1.0},
-	"medium": {"height": 760, "msaa": Viewport.MSAA_2X, "shadow": 2048, "shadow_dist": 70.0, "splits": 1, "glow": true, "fx": 0.8},
-	"low": {"height": 620, "msaa": Viewport.MSAA_DISABLED, "shadow": 1024, "shadow_dist": 50.0, "splits": 1, "glow": false, "fx": 0.55},
+	"high": {"height": 1080, "msaa": Viewport.MSAA_2X, "shadow": 2048, "shadow_dist": 58.0, "splits": 2, "glow": true, "fx": 1.0},
+	"medium": {"height": 900, "msaa": Viewport.MSAA_2X, "shadow": 2048, "shadow_dist": 40.0, "splits": 1, "glow": false, "fx": 0.8},
+	"low": {"height": 720, "msaa": Viewport.MSAA_DISABLED, "shadow": 1024, "shadow_dist": 28.0, "splits": 1, "glow": false, "fx": 0.55},
 }
 const ORDER := ["high", "medium", "low"]
 const FPS_CHOICES := [30, 60, 90, 120]
 const WARMUP := 4.0        # seconds at the start of a match that are not judged
 const DOWN_AFTER := 3.0    # seconds below the floor before stepping down
-const UP_AFTER := 15.0     # seconds with room to spare before stepping up
+const UP_AFTER := 30.0     # require sustained headroom before raising the pixel budget
 
 signal changed
 
@@ -35,11 +34,13 @@ var _auto := true
 var _ups := 0              # times stepped up this session: stop after bouncing, never oscillate
 var _judging := false      # set by sample() while a match is running past its warm-up
 var _counter: Label
+var _in_match := false
+var _paused := false
+var _busy_secs := 0.0
 
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
-	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	get_viewport().size_changed.connect(_apply)
 	apply_setting()
 
@@ -47,11 +48,11 @@ func _ready() -> void:
 func apply_setting() -> void:
 	var g: String = Save.state.get("graphics", "auto")
 	_auto = g == "auto"
-	tier_id = Save.state.get("auto_tier", "high") if _auto else g
+	tier_id = Save.state.get("auto_tier", "medium") if _auto else g
 	if not TIERS.has(tier_id):
-		tier_id = "high"
+		tier_id = "medium"
 	tier = TIERS[tier_id]
-	Engine.max_fps = int(Save.state.get("fps", 60))
+	_update_cap()
 	_show_counter(bool(Save.state.get("show_fps", false)))
 	_apply()
 
@@ -76,11 +77,40 @@ func _show_counter(on: bool) -> void:
 
 ## Called when a match starts loading: the warm-up begins again and counting starts fresh.
 func match_begin() -> void:
+	_in_match = true
+	_update_cap()
 	_warm = 0.0
 	_low_secs = 0.0
+	_busy_secs = 0.0
 	_good_secs = 0.0
 	_acc = 0.0
 	_frames = 0
+
+
+func match_end() -> void:
+	_in_match = false
+	_judging = false
+	_update_cap()
+
+
+## A temporary profile for the independent benchmark. The saved profile is untouched.
+func preview(id: String) -> void:
+	_auto = false
+	tier_id = id
+	tier = TIERS[id]
+	match_begin()
+	_judging = false
+	Engine.max_fps = 60
+	_show_counter(false)
+	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+	_apply()
+
+
+func _update_cap() -> void:
+	_paused = get_tree().paused
+	var playing := _in_match and not _paused
+	Engine.max_fps = int(Save.state.fps) if playing else (15 if _paused else 30)
+	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), playing and _auto)
 
 
 ## Applies the tier to the main viewport. Scenes with their own lights read `tier` and listen to `changed`.
@@ -96,6 +126,11 @@ func _apply() -> void:
 
 
 func _process(dt: float) -> void:
+	if get_tree().paused != _paused:
+		_update_cap()
+		_judging = false
+		_acc = 0.0
+		_frames = 0
 	_acc += dt
 	_frames += 1
 	if _acc >= 0.5:
@@ -118,20 +153,22 @@ func sample(dt: float) -> void:
 func _judge(span: float) -> void:
 	var cap: float = Engine.max_fps if Engine.max_fps > 0 else 60.0
 	var floor_fps: float = min(cap, 60.0) * 0.83          # 50 at 60 and above, 25 at 30
+	var gpu_ms := RenderingServer.viewport_get_measured_render_time_gpu(get_viewport().get_viewport_rid())
+	var budget := 1000.0 / cap
+	# A phone can still hit its cap while the GPU is nearly saturated. Leave some headroom.
+	_busy_secs = _busy_secs + span if gpu_ms > 0.86 * budget else maxf(0.0, _busy_secs - span)
 	if fps_now < floor_fps:
 		_low_secs += span
 		_good_secs = 0.0
 	else:
 		_low_secs = max(0.0, _low_secs - span * 0.5)
-		# room to spare: the frame rate holds its cap and the graphics chip is busy for under 55% of each frame
-		var gpu_ms := RenderingServer.viewport_get_measured_render_time_gpu(get_viewport().get_viewport_rid())
-		var budget: float = 1000.0 / min(cap, 60.0)
-		if fps_now >= min(cap, 60.0) * 0.95 and gpu_ms > 0.0 and gpu_ms < budget * 0.55:
+		if cap >= 60 and fps_now >= cap * 0.95 and gpu_ms > 0.0 and gpu_ms < budget * 0.42:
 			_good_secs += span
 		else:
 			_good_secs = 0.0
 	var i := ORDER.find(tier_id)
-	if _low_secs >= DOWN_AFTER and i < ORDER.size() - 1:
+	if (_low_secs >= DOWN_AFTER or _busy_secs >= 5.0) and i < ORDER.size() - 1:
+		_ups = 2  # don't bounce straight back into the same bottleneck this session
 		_set_auto_tier(ORDER[i + 1])
 	elif _good_secs >= UP_AFTER and i > 0 and _ups < 2:
 		_ups += 1
@@ -139,6 +176,7 @@ func _judge(span: float) -> void:
 
 
 func _set_auto_tier(id: String) -> void:
+	_busy_secs = 0.0
 	_low_secs = 0.0
 	_good_secs = 0.0
 	_warm = WARMUP - 1.5   # give the new tier a moment before judging it

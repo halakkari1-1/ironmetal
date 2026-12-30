@@ -34,14 +34,350 @@ func _ready() -> void:
 		"wheels": await _wheels()
 		"victory": await _victory()
 		"engines": await _engines()
+		"soundcheck": await _soundcheck()
 		"dumpmesh": _dumpmesh()
 		"arenas": await _arenas()
 		"jump": await _jump()
 		"perf": await _perf()
+		"mobile": await _mobile()
+		"tiers": await _tiers()
+		"benchmark": await _benchmark()
+		"sensors": await _sensors()
+		"soil": await _soil()
+		"last_car": await _last_car()
 		"lockon": await _lockon()
 		"net_host": await _net_host()
 		"net_join": await _net_join()
+	# Let the mixer release any active voices before the test process exits.
+	if main.game:
+		main._end_game()
+	for voice in Sfx.get_children():
+		if voice is AudioStreamPlayer or voice is AudioStreamPlayer3D:
+			voice.stop()
+	await get_tree().create_timer(0.25).timeout
 	get_tree().quit()
+
+
+class SensorFixture:
+	var charging := true
+	var current := -2147483648
+	var thermal := 0
+
+	func isCharging() -> bool:
+		return charging
+
+	func getIntProperty(key: int) -> int:
+		assert(key == 2)
+		return current
+
+	func getCurrentThermalStatus() -> int:
+		return thermal
+
+
+func _sensors() -> void:
+	# Simulated readings exercise early termination without heating a real phone.
+	I18n.set_lang("ar")
+	var original: Dictionary = Save.state.duplicate(true)
+	main._benchmark()
+	var meter = main.meter
+	var fixture := SensorFixture.new()
+	meter._battery = fixture
+	meter._power = fixture
+	meter._read_sensors()
+	fixture.charging = false
+	meter._read_sensors()
+	assert(meter._current_samples == 0)
+	fixture.current = -425000
+	meter._read_sensors()
+	assert(meter._current_samples == 1 and meter._current_sum == 425.0)
+	await get_tree().create_timer(0.7).timeout
+	fixture.thermal = 2
+	await get_tree().create_timer(2.1).timeout
+	assert(meter.recommendation.cap == 30 and meter.recommendation.id == "low")
+	assert(meter.results.size() == 1 and meter.results[0].ma == 425.0)
+	meter.close()
+	assert(Save.state == original and main.meter == null)
+	print("TEST simulated sensors: rejected charging and missing values, converted current, stopped early on heat, no settings written")
+
+
+func _benchmark() -> void:
+	Save.state.lang = _arg("lang", "ar")
+	I18n.set_lang(Save.state.lang)
+	var old: Dictionary = Save.state.duplicate(true)
+	main._settings()
+	for f in 4:
+		await get_tree().process_frame
+	await _shot("settings")
+	main._benchmark()
+	for f in 12:
+		await get_tree().process_frame
+	main.meter.close()
+	await get_tree().process_frame
+	assert(main.meter == null and Engine.max_fps == 30 and Save.state == old)
+	main._benchmark()
+	var meter = main.meter
+	await get_tree().create_timer(1.15).timeout
+	await _shot("testing")
+	while meter.recommendation.is_empty():
+		await get_tree().process_frame
+	for f in 5:
+		await get_tree().process_frame
+	await _shot("results")
+	print("TEST benchmark ", meter.results, " pick=", meter.recommendation)
+	assert(meter.results.size() == 3 and Save.state == old)
+	var bad := {"id": "low", "fps": 36, "p95": 34, "gpu": 18, "step": 4, "cpu": 26}
+	var mid := {"id": "medium", "fps": 59, "p95": 19, "gpu": 8, "step": 2, "cpu": 35}
+	var high := {"id": "high", "fps": 60, "p95": 18, "gpu": 15, "step": 3, "cpu": 45}
+	assert(meter.choose([bad]).cap == 30 and meter.choose([mid, high]).id == "medium")
+	high.gpu = 0.0
+	assert(meter.choose([mid, high]).id == "medium")
+	mid.heat = 2
+	assert(meter.choose([mid]).cap == 30 and meter.choose([mid]).id == "low")
+	var pick: Dictionary = meter.recommendation
+	meter.apply()
+	assert(main.meter == null and Save.state.graphics == pick.id and Save.state.fps == pick.cap)
+	Save.state = old
+	Save.write()
+	Quality.apply_setting()
+	print("TEST benchmark cancel, apply, no rewards, slow device and missing GPU timer OK")
+
+
+func _soil() -> void:
+	Save.state.graphics = "medium"
+	Quality.apply_setting()
+	seed(52025)
+	var g := await _start(0, "ghost", 1, "last_car")
+	g.set_process(false)
+	g.hud.visible = false
+	var p := g.player
+	var a := g.arena
+	for c in g.cars:
+		c.visible = c == p
+	var r: Dictionary = a.ramps[0]
+	var f := Vector2(r.fx, r.fz)
+	var side := Vector2(f.y, -f.x)
+	var start := Vector2(r.x, r.z) - f * 29.0
+	var center := start + f * 12.0 + side * 3.0
+	p.speed = 14.0
+	p.heading = atan2(f.x, f.y)
+	p.slip = 0.45
+	for j in 20:
+		var at := start + f * j
+		p.x = at.x
+		p.z = at.y
+		a.soil.tick([p], p, 0.075)
+	p.position = Vector3(p.x, a.height_at(p.x, p.z), p.z)
+	p.rotation.y = p.heading
+	var wheel := start + f * 10.0 + side * p.dims.x * 0.36
+	assert(a.soil.height(wheel.x, wheel.y) < -0.03)
+	assert(p.rut_depth > 0.015 and p.rut_depth <= 0.085)
+	g._vertical(p, 1.0 / 60.0, p.x, p.z, true)
+	assert(p.position.y < p.y)
+	p.rut_depth = 0
+	var at := Vector3(center.x, 0, center.y)
+	g.camera.global_position = at + Vector3.UP * 8.0 - Vector3(f.x, 0, f.y) * 13.0
+	g.camera.look_at(at, Vector3.UP)
+	g.fx.explosion(at, 1.6, "rocket")
+	a.soil.tick([], p, 0.1)
+	var sink := a.soil.height(center.x, center.y)
+	assert(sink < -0.55 and sink > -1.0)
+	for j in 17:
+		await get_tree().process_frame
+	await _shot("blast")
+	await get_tree().create_timer(2.4).timeout
+	await _shot("crater")
+	var height := a.height_at(center.x, center.y)
+	p.x = center.x
+	p.z = center.y
+	p.y = 0.0
+	for j in 80:
+		g._vertical(p, 1.0 / 60.0, p.x, p.z, true)
+	assert(absf(p.y - height) < 0.01)
+	a.soil.crater(Vector2(r.x, r.z), 2.0)
+	assert(is_zero_approx(a.soil.height(r.x, r.z)))
+	print("TEST tyre rut=", a.soil.height(wheel.x, wheel.y), " crater=", sink, " car=", p.y, " ramp protected")
+	main._lobby()
+	await get_tree().process_frame
+
+
+## Test the one-life mode through actual finger events and both end conditions.
+func _last_car() -> void:
+	Save.state.graphics = "medium"
+	Save.state.scheme = "classic"
+	Save.state.fps = 60
+	Quality.apply_setting()
+	for lang in ["ar", "en"]:
+		I18n.set_lang(lang)
+		main._setup_screen()
+		for f in 4:
+			await get_tree().process_frame
+		await _shot("setup_" + lang)
+		assert(Engine.max_fps == 30)
+		seed(52025)
+		var g := await _start(0, "ghost", 1, "last_car")
+		g.set_process(false)
+		assert(g.cars.size() == 5 and g.cars.all(func(c): return c.lives == 1))
+		var p := g.player
+		var h: HUD = g.hud
+		assert(Engine.max_fps == 60 and h._btn_drift.visible)
+		g.countdown = 0.001
+		h._on_touch(0, Vector2(200, 560), true)
+		h._drag_stick(Vector2(200, 490))
+		g._process(1.0 / 60)
+		assert(p.speed > 0 and p.throttle > 0.9)
+		for f in 44:
+			g._process(1.0 / 60)
+		h._on_touch(1, h._btn_drift.position + h._btn_drift.size * 0.5, true)
+		h._drag_stick(Vector2(154, 505))
+		p.boost_cd = 2.0
+		for f in 22:
+			g._process(1.0 / 60)
+		print("TEST drift slip=%.2f remaining turbo cooldown=%.2f" % [p.slip, p.boost_cd])
+		assert(g.drifting and p.slip > 0.32 and p.boost_cd < 1.55)
+		p.boost_cd = 0.0
+		h.update_hud(g, 0.0)
+		for f in 4:
+			await get_tree().process_frame
+		await _shot("drift_" + lang)
+		main._pause()
+		for f in 2:
+			await get_tree().process_frame
+		assert(Engine.max_fps == 15 and not g.drifting and p.throttle == 0)
+		main._resume()
+		for f in 2:
+			await get_tree().process_frame
+		assert(Engine.max_fps == 60)
+		var hp := p.hp
+		g.time = g.fight_start + 56
+		g._update_ring(0.1)
+		assert(g.safe_radius < g.arena.half and p.hp < hp)
+		h.update_hud(g, 0.1)
+		for f in 3:
+			await get_tree().process_frame
+		await _shot("ring_" + lang)
+		if lang == "ar":
+			g.damage(p, 5000, g.cars[1])
+		else:
+			for c in g.cars:
+				if c != p:
+					g.damage(c, 5000, p)
+		g._check_end()
+		assert(g.state == "ending" and g.result == ("loss" if lang == "ar" else "win"))
+		assert(g.cars.all(func(c): return c.respawn_t == 0))
+		print("TEST last_car ", lang, " result=", g.result, " drift, pause, ring and elimination OK")
+		main._lobby()
+		await get_tree().process_frame
+	for i in Data.MAPS.size():
+		seed(711 + i)
+		var g := await _start(i, "ghost", i % 3, "last_car")
+		g.set_process(false)
+		# Compare the spatial index to an exhaustive scan, including rotated boxes.
+		for j in 1000:
+			var x := randf_range(-g.arena.half, g.arena.half)
+			var z := randf_range(-g.arena.half, g.arena.half)
+			var hit := g.hit_obstacle(x, 1.0, z)
+			var expected := {}
+			for o in g.arena.obstacles:
+				if o.h + 0.3 >= 1 and Match.inside_obstacle(o, x, z):
+					expected = o
+					break
+			assert(hit == expected)
+		_simulate(g, 165)
+		assert(g.result in ["win", "loss"])
+		print("TEST last_car simulation ", g.map.id, " result=", g.result, " seconds=", roundi(g.time))
+		main._lobby()
+		await get_tree().process_frame
+
+
+## Stress the viewport independently of the desktop's initial window size.
+func _tiers() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	get_window().borderless = true
+	get_window().size = Vector2i(3120, 1440)
+	for f in 5:
+		await get_tree().process_frame
+	Save.state.fps = 60
+	I18n.set_lang("ar")
+	seed(52025)
+	var g := await _start(0, "ghost", 1, "last_car")
+	g.set_process(false)
+	var win := DisplayServer.window_get_size()
+	for tier in ["low", "medium", "high"]:
+		Save.state.graphics = tier
+		Quality.apply_setting()
+		for f in 5:
+			await get_tree().process_frame
+		var height := roundi(get_viewport().scaling_3d_scale * win.y)
+		print("TEST tier=", tier, " window=", win, " rendered height=", height)
+		assert(height == mini(Quality.tier.height, win.y))
+		await _shot("tier_" + tier)
+	Save.state.graphics = "auto"
+	Save.state.auto_tier = "medium"
+	Quality.apply_setting()
+	Quality.fps_now = 37.0
+	Quality._judge(2.5)
+	assert(Quality.tier_id == "medium")
+	Quality._judge(0.5)
+	assert(Quality.tier_id == "low")
+	print("TEST sustained slowdown switched medium to low")
+	main._lobby()
+	await get_tree().process_frame
+
+
+## A repeatable orbit and drive, with real draws at a fixed simulation step.
+## --test=mobile --tier=medium --out=...  (use the same viewport and renderer for both builds)
+func _mobile() -> void:
+	Save.state.graphics = _arg("tier", "medium")
+	Quality.apply_setting()
+	print("TEST menu cap=", Engine.max_fps)
+	for i in Data.MAPS.size():
+		if _arg("map", Data.MAPS[i].id) != Data.MAPS[i].id:
+			continue
+		seed(52025 + i)
+		var g := await _start(i, "ghost", 1)
+		g.set_process(false)
+		g.countdown = 10.0
+		var vp := get_viewport()
+		RenderingServer.viewport_set_measure_render_time(vp.get_viewport_rid(), true)
+		for f in 30:
+			g._process(1.0 / 60)
+			await get_tree().process_frame
+		g.hud._count.modulate.a = 0
+		var tag := "%s_%s" % [g.map.id, Quality.tier_id]
+		await _shot(tag + "_start")
+		var prims := 0
+		var draws := 0
+		var gpu := 0.0
+		var samples := 120
+		g.look_hold(true)
+		for f in samples:
+			g.look_yaw = TAU * float(f) / samples
+			g._snap_camera()
+			await get_tree().process_frame
+			prims += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)
+			draws += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
+			gpu += RenderingServer.viewport_get_measured_render_time_gpu(vp.get_viewport_rid())
+		print("TEST orbit %s scale=%.2f cap=%d primitives=%d draws=%d GPU_ms=%.2f" % [tag, vp.scaling_3d_scale, Engine.max_fps, prims / samples, draws / samples, gpu / samples])
+		g.look_yaw = 0
+		g.look_hold(false)
+		g._snap_camera()
+		g.countdown = 0.001
+		g.hud._keys[KEY_W] = true
+		g.hud._keys[KEY_SPACE] = true
+		var cpu := PackedFloat32Array()
+		for f in 240:
+			g.hud._keys[KEY_A] = f >= 95 and f < 135
+			var start := Time.get_ticks_usec()
+			g._process(1.0 / 60)
+			cpu.append((Time.get_ticks_usec() - start) / 1000.0)
+			await get_tree().process_frame
+			if f == 90:
+				await _shot(tag + "_drive")
+		cpu.sort()
+		print("TEST drive %s match CPU ms median=%.3f p95=%.3f" % [tag, cpu[120], cpu[227]])
+		main._lobby()
+		await get_tree().process_frame
 
 
 func _shot(name: String) -> void:
@@ -70,6 +406,8 @@ func _simulate(g: Match, seconds: float) -> void:
 			break
 		g._think(g.player, 1.0 / 30)
 		g._process(1.0 / 30)
+		if g.state == "ending":
+			break
 		if g.player.respawn_t <= 0 and not g.player.alive and g.player.lives == 0:
 			break
 
@@ -108,10 +446,12 @@ func _jump() -> void:
 				air_t += 1.0 / 60.0
 			max_y = max(max_y, p.y)
 		print("TEST jump %s: speed %.1f max_y %.2f air %.2fs distance %.1f m" % [g.map.id, p.speed, max_y, air_t, took_off.distance_to(landed)])
+		assert(air_t > 0.1 and landed != Vector2.ZERO)
 		# a hill: drive across the first one
 		if g.arena.hills.size():
 			var h: Dictionary = g.arena.hills[0]
-			p.x = h.x - 25
+			# Approach within the hill's reserved area, clear of unrelated nearby cover.
+			p.x = h.x - h.s * 1.3
 			p.z = h.z
 			p.heading = PI / 2
 			p.speed = 10
@@ -126,6 +466,7 @@ func _jump() -> void:
 				top = max(top, p.y)
 				pitch = max(pitch, abs(p.tilt.x))
 			print("TEST hill %s: height %.2f, max %.2f, pitch %.1f deg" % [g.map.id, h.h, top, rad_to_deg(pitch)])
+			assert(top > h.h * 0.9 and pitch > 0.01)
 		main._lobby()
 		await get_tree().process_frame
 
@@ -196,22 +537,80 @@ func _dumpmesh() -> void:
 		model.free()
 
 
-## Every car's engine through a run: idle, full throttle up through the gears, lift off, brake to a stop.
+## Record one vehicle. Pass --car=<id> to audition a different engine.
+func _soundcheck() -> void:
+	# Capture the actual in-engine mix, including the limiter and gearbox transitions.
+	var rec := AudioEffectRecord.new()
+	rec.format = AudioStreamWAV.FORMAT_16_BITS
+	AudioServer.add_bus_effect(0, rec)
+	Engine.max_fps = 60
+	Sfx.engine_start(_arg("car", "ghost"))
+	rec.set_recording_active(true)
+	var t := 0.0
+	var gears := 1
+	var drift := false
+	while t < 8.0:
+		await get_tree().process_frame
+		var dt := get_process_delta_time()
+		t += dt
+		var throttle := 0.0
+		var speed := 0.0
+		if t > 0.7 and t < 4.0:
+			speed = (t - 0.7) / 3.3
+			throttle = 1
+		elif t >= 4.0 and t < 5.4:
+			speed = 1.0 - 0.24 * (t - 4.0)
+			throttle = 0.52
+		elif t >= 5.4:
+			speed = maxf(0.0, 0.664 - 0.5 * (t - 5.4))
+			throttle = -0.8 if speed > 0 else 0.0
+		var slip := smoothstep(4.0, 4.3, t) * (1.0 - smoothstep(5.0, 5.4, t)) * 0.6
+		Sfx.engine_set(throttle, speed, dt, slip)
+		gears = maxi(gears, Sfx._gear)
+		drift = drift or (slip > 0.5 and Sfx._scrub.playing)
+	rec.set_recording_active(false)
+	var wav := rec.get_recording()
+	AudioServer.remove_bus_effect(0, AudioServer.get_bus_effect_count(0) - 1)
+	assert(wav != null and wav.get_length() > 5 and drift and gears > 2)
+	var saved := wav.save_to_wav(out + "/engine.wav")
+	assert(saved == OK)
+	Sfx.engine_set(-1.0, -0.4, 0.1)
+	assert(Sfx._gear == 1)
+	Sfx.engine_stop()
+	assert(not Sfx._scrub.playing and not Sfx._gear_hit.playing)
+	print("TEST captured idle, gear changes, sliding and braking. Gears=", gears, " seconds=", wav.get_length())
+
+
 func _engines() -> void:
 	for c in Data.CARS:
 		Sfx.engine_start(c.id)
+		assert(Sfx.ENGINE_CLASS.has(c.id) and Sfx.ENGINE_TUNE.has(c.id))
+		assert(Sfx._scrub.stream.loop and not Sfx._gear_hit.stream.loop)
 		var sp := 0.0
 		var log := []
+		var shifted := false
 		for i in 360:   # 6 s at 60 fps
 			var t := i / 60.0
 			var th := 1.0 if t > 0.5 and t < 4.5 else 0.0
 			sp = clamp(sp + (0.28 if th > 0 else -0.35) / 60.0, 0.0, 1.0)
 			Sfx.engine_set(th, sp, 1.0 / 60.0)
+			shifted = shifted or Sfx._gear_hit.playing
 			if i % 60 == 30:
 				var live := Sfx._engine_layers.filter(func(p): return p.playing and not p.stream_paused).size()
+				assert(live > 0 and live <= 3)
+				if i == 30 or Sfx._engine_class == "tank":
+					assert(live == 1)
 				log.append("%.1fs g%d %d voices" % [t, Sfx._gear, live])
+		assert(shifted == (Sfx._engine_class != "tank"))
+		for i in 30:
+			Sfx.engine_set(1.0, 0.75, 1.0 / 30.0, 0.9, true)
+		assert(not Sfx._scrub.playing)
+		Sfx.engine_set(-1.0, -0.25, 1.0 / 30.0)
+		assert(Sfx._gear == 1)
 		print("TEST engine %s (%s): %s" % [c.id, Sfx._engine_class, ", ".join(log)])
 		Sfx.engine_stop()
+		assert(Sfx._engine_layers.all(func(p): return not p.playing))
+		assert(not Sfx._near.playing and not Sfx._scrub.playing and not Sfx._gear_hit.playing)
 
 
 ## The end-of-match screen: a win with the player as MVP, then a loss with a bot as MVP (in Arabic).
@@ -755,7 +1154,7 @@ func _perf() -> void:
 			if n is MultiMeshInstance3D and n.material_override == Arena._wreck_mat: groups.wrecks.append(n)
 			elif n is Car: groups.cars.append(n)
 			elif n is GPUParticles3D or n is CPUParticles3D: groups.particles.append(n)
-			elif n.get_parent() == g.arena and n.scene_file_path.contains("buildings"): groups.buildings.append(n)
+			elif n.is_in_group("skyline"): groups.buildings.append(n)
 		var base := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)
 		for gk in groups:
 			for n in groups[gk]: n.visible = false
@@ -785,23 +1184,37 @@ func _perf() -> void:
 
 ## An enemy parked in front of the player: the lock reticle, auto fire and damage numbers.
 func _lockon() -> void:
+	seed(52025)
 	var g := await _start(0, "toxic", 1)
-	g.countdown = 0.01
-	while g.state != "fight":
-		await get_tree().process_frame
+	g.set_process(false)
+	g.countdown = 0.001
 	var p := g.player
 	var e: Car = g.cars.filter(func(c): return c != p)[0]
 	for c in g.cars:
+		c.human = true
 		if c != p and c != e:
-			c.x = 999; c.z = 999
-	e.ai = {}
-	e.x = p.x + sin(p.heading) * 18
-	e.z = p.z + cos(p.heading) * 18
+			c.hide_t = 10.0
+	# Use the clear approach to a ramp and put a test wall between the two cars.
+	var ramp: Dictionary = g.arena.ramps[0]
+	p.x = ramp.x - ramp.fx * 28
+	p.z = ramp.z - ramp.fz * 28
+	p.heading = atan2(ramp.fx, ramp.fz)
+	e.x = p.x + ramp.fx * 18
+	e.z = p.z + ramp.fz * 18
 	e.heading = p.heading
+	g._snap_camera()
 	for f in 50:
-		e.x = p.x + sin(p.heading) * 18
-		e.z = p.z + cos(p.heading) * 18
-		e.speed = 0
+		g._process(1.0 / 60)
 		await get_tree().process_frame
+	assert(p.lock == e and p.firing and e.hp < e.max_hp)
 	print("TEST lock=%s firing=%s enemy_hp=%.0f/%.0f numbers=%d" % [p.lock.data.name if p.lock else "none", p.firing, e.hp, e.max_hp, g.hud._numbers.get_child_count()])
 	await _shot("lockon")
+	var wall := {"kind": "box", "hw": 2.0, "hd": 2.0, "h": 6.0, "x": (p.x + e.x) * 0.5, "z": (p.z + e.z) * 0.5}
+	g.arena.obstacles.append(wall)
+	g.arena._index_cover()
+	g._update_lock(p)
+	assert(p.lock == null)
+	wall.dead = true
+	g._update_lock(p)
+	assert(p.lock == e)
+	print("TEST cover broke lock, cleared cover restored lock")
